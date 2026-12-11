@@ -283,9 +283,11 @@ fi
 
 ## 常见问题速查（Troubleshooting）
 
-1. **`colab new --gpu G4` 返回 HTTP 400 或长时间超时**：
-   - 先用 `colab usage` 确认账户有正的 CU 余额；
-   - Google 动态算力池高峰期偶发排队，可设置 `COLAB_CLI_REQUEST_TIMEOUT=300` 重试，或先切 `--gpu L4`（24 GB，开 `--t5_cpu`）临时验证。
+1. **`colab new --gpu G4` 返回 HTTP 503 / 400 或暂时无可用容量**：
+   - G4（RTX PRO 6000）属于共享动态算力池，高峰期偶发 `HTTP 503` 属正常现象；
+   - **会话保留策略（重要）**：在积分充裕时（当前 ~993 CU ≈ 80 小时 G4），**一旦抢到 G4 且处于连续开发/调试时段，不要在短休间隙反复 `stop`/`new`**（既省去重新挂载与 80s 预热，也避免再次遇 503）；**只在外出、睡觉或当天工作彻底结束时执行 `colab stop -s csc4140-g4`**；
+   - 可运行合规低频重试脚本 `./.venv/bin/python scripts/colab/acquire_g4.py`（默认每 120–150 秒礼貌重试、带上限与桌面弹窗提醒，不违反 Colab ToS）。
+   - 若长时间 503 且急需验证逻辑，本地可先跑 `server.ws_server --backend dry` 或 `scripts/mock_server.py`，或用 CPU VM（`0.08 CU/hr`）预下载 `LingBot-Map` 等权重。
 2. **`colab ssh` 报 HTTP 400 Bad/Unsupported Pubkey**：
    - 检查是否误用了 RSA 密钥；务必使用 `ed25519`（`~/.ssh/colab`）。
 3. **`colab ssh` 报 HTTP 429**：

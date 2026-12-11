@@ -203,7 +203,8 @@ PY
 2. **验证 Colab G4 96 GB 双模型余量**：
    - 在 `csc4140-g4` 上记录 `lingbot-world-v2-realtime` 稳态峰值显存（预期 ~26.4–30 GB）；
    - 确认剩余 **>60 GB VRAM** 后，Day 4–5 即可放心在同卡加载 `LingBot-Map`（~6–10 GB）和轻量 CLIP/SigLIP 或 VLM 裁判（~4–8 GB），总显存 < 50 GB，留有近一倍安全余量！
-3. **测试全部完成后，务必清理关闭所有 Colab 会话**：
+3. **工作流与停机策略**：
+   - 若接下来还要继续推进 Phase 1/2 调试且积分充裕，**可保持 `csc4140-g4` 运行复用**（避免高峰期重抢遇到 HTTP 503）；仅在**外出、睡觉或当日收工**时执行停机止损：
    ```bash
    colab stop --all
    colab sessions

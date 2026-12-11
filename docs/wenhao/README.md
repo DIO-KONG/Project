@@ -12,6 +12,7 @@
 
 ## 关键脚本入口
 - `scripts/colab/probe_hardware.py` — 探测 Colab GPU 型号、`sm_120` 算力与显存
+- `scripts/colab/acquire_g4.py` — 低频礼貌重试申请 G4（防 503 暴击、带桌面通知与次数上限）
 - `scripts/colab/download_weights.py` — 用廉价 CPU VM 下载 ~15 GB 必需权重与预编译轮子至 Drive
 - `scripts/colab/verify_drive_weights.py` — 校验 Drive 权重与轮子完整性
 - `scripts/colab/bootstrap_g4.sh` — G4 开机环境初始化与 Drive → NVMe 权重/缓存同步
