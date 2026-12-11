@@ -18,7 +18,7 @@
 ### Team Member: Wenhao
 - **Duties**: Cloud world-model backend (`server/`), `LingBot-Map` 3D recon & collision, compute orchestration, profiling. Detailed docs: `docs/wenhao/`.
 - **Local Env**: Debian 13 (Trixie), RTX 4070 Laptop (8 GB VRAM); Conda binary at `~/miniconda3/bin/conda` (not on `PATH`); workspace venv at `./.venv` (Python 3.12).
-- **SSH Key (Colab)**: `~/.ssh/colab` (pub: `~/.ssh/colab.pub`; Colab rejects `ssh-rsa`). Tunnel script: `./scripts/tunnel_g4.sh`.
+- **SSH Key (Colab)**: `~/.ssh/colab` (pub: `~/.ssh/colab.pub`; Colab rejects `ssh-rsa`, pass `-i ~/.ssh/colab` explicitly to `colab ssh`). Tunnel script: `./scripts/tunnel_g4.sh`. Note: Colab enforces 1 concurrent SSH session per VM (HTTP 429) — launch remote servers via `colab exec` (0 SSH slots) and reserve the single SSH slot for the port-forward tunnel.
 - **Colab CLI Guardrails (Wenhao's Agent ONLY)**:
   - Check `./.venv/bin/colab usage` and `colab sessions` before allocating GPUs; always pass a named session `-s <name>` (e.g., `csc4140-g4`, `csc4140-dl`).
   - **Cost discipline**: Use default CPU VM (`~0.08 CU/hr`) for weight downloads/file ops; request `--gpu G4` (`~10.05 CU/hr`) only for inference/3D recon/benchmarks; always run `colab stop -s <name>` when done (or use `colab run`).

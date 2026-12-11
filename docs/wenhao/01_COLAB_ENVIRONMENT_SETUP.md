@@ -88,7 +88,7 @@ pip install \
 
 ### 2.3 Colab SSH 专用 `ed25519` 密钥与隧道配置
 
-`google-colab-cli` 服务端**强制拒绝 RSA 密钥**，只接受 `ed25519` 或 `ecdsa`，默认扫描 `~/.ssh/colab.pub`。
+`google-colab-cli` 服务端**强制拒绝 RSA 密钥**，只接受 `ed25519` 或 `ecdsa`（默认自动扫描 `~/.ssh/id_ed25519.pub`；因你已重命名为 `~/.ssh/colab`，调用 `colab ssh` 时需显式传 `-i ~/.ssh/colab`）。
 
 - **已生成密钥路径**：
   - 私钥：`~/.ssh/colab`（`/home/wenhao/.ssh/colab`）
@@ -289,7 +289,8 @@ fi
 2. **`colab ssh` 报 HTTP 400 Bad/Unsupported Pubkey**：
    - 检查是否误用了 RSA 密钥；务必使用 `ed25519`（`~/.ssh/colab`）。
 3. **`colab ssh` 报 HTTP 429**：
-   - 单个 Colab VM 限制同时并发的 SSH 连接数；先关闭多余的终端/IDE SSH 窗口。
+   - 单个 Colab VM 仅允许 **1 个并发 SSH 连接**（已实测验证）。
+   - **最佳实践**：始终用 `colab exec`（走 Jupyter Kernel，占 **0 个 SSH 槽位**）启动/管理远端推理服务，把唯一的 SSH 槽位专留给 `./scripts/tunnel_g4.sh`；若旧隧道异常中断残留，可运行 `./scripts/tunnel_g4.sh csc4140-g4 30000 --force` 强制接管。
 4. **`sageattention` 报 CUDA arch mismatch**：
    - 预编译轮子只针对 `sm_120`（RTX 5090 / RTX PRO 6000 G4 / RTX 5080）；如果切到 L4 (`sm_89`) 或 A100 (`sm_80`)，需 `pip install --no-build-isolation sageattention` 现场源码编译或切回 SDPA/FlashAttention。
 5. **会话满 24 小时自动回收**：

@@ -57,9 +57,9 @@ time colab new -s csc4140-probe --gpu G4
 # 2. 执行一次性硬件探针（已脚本化为 scripts/colab/probe_hardware.py）
 colab exec -s csc4140-probe -f scripts/colab/probe_hardware.py
 
-# 3. 顺便验证实时 CU 消耗速率与 SSH 连通性
+# 3. 顺便验证实时 CU 消耗速率与 SSH 连通性（注意显式传 -i ~/.ssh/colab）
 colab usage
-colab ssh -s csc4140-probe -- 'nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv'
+colab ssh -s csc4140-probe -i ~/.ssh/colab -- 'nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv'
 
 # 4. 探测完毕立刻关机！
 colab stop -s csc4140-probe
@@ -100,22 +100,22 @@ colab new -s csc4140-g4 --gpu G4
 colab drivemount -s csc4140-g4
 
 # 2. 执行 bootstrap_g4.sh（见 01_COLAB_ENVIRONMENT_SETUP.md Step 4），同时计时 Drive → NVMe 同步耗时
-time colab ssh -s csc4140-g4 -- bash < scripts/colab/bootstrap_g4.sh
+time colab ssh -s csc4140-g4 -i ~/.ssh/colab -- bash < scripts/colab/bootstrap_g4.sh
 
 # 3. 验证预编译 sm_120 内核加载
-colab ssh -s csc4140-g4 -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && python -c "import torch, sageattention, torchao, diffusers; print(torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability())"'
+colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && python -c "import torch, sageattention, torchao, diffusers; print(torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability())"'
 
 # 4. 首次编译预热 + 标准速度基准测试（10 chunks: 5 预热 + 5 稳态，输出首帧延迟、s/chunk、FPS）
-colab ssh -s csc4140-g4 -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && lingbot bench --bench_e2e'
+colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && lingbot bench --bench_e2e'
 
 # 5. 将编译好的 .inductor_cache 回存 Google Drive（后续每次冷启动直接省 2 分钟！）
-colab ssh -s csc4140-g4 -- 'mkdir -p /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4 && rsync -ah /content/lingbot-world-v2-realtime/.inductor_cache/ /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4/'
+colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'mkdir -p /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4 && rsync -ah /content/lingbot-world-v2-realtime/.inductor_cache/ /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4/'
 
 # 6. 连续 120 秒无头交互压测（直接验证 Rubric 30% 的 “2+ 分钟不 OOM、不崩” 硬指标）
-colab ssh -s csc4140-g4 -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && SDL_VIDEODRIVER=dummy lingbot play --headless-seconds 120'
+colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && SDL_VIDEODRIVER=dummy lingbot play --headless-seconds 120'
 ```
 
-> **顺手记录显存余量**：在第 6 步运行期间，另开一个终端跑 `colab ssh -s csc4140-g4 -- 'nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv'`，记下峰值显存和剩余显存（预期已用 ~27–30 GB，剩余 **~65+ GB**）。
+> **顺手记录显存余量**：在第 6 步运行期间，另开一个终端用 `colab exec`（不占 SSH 槽位）跑 `echo '!nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv' | colab exec -s csc4140-g4`，记下峰值显存和剩余显存（预期已用 ~27–30 GB，剩余 **~65+ GB**）。
 
 ---
 
@@ -130,16 +130,14 @@ colab ssh -s csc4140-g4 -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin
 
 ### 2. 最小化实测步骤（复用当前 `csc4140-g4` 会话）
 
-**终端 A（本地建立端口转发，直接运行仓库脚本）**：
-```bash
-./scripts/tunnel_g4.sh csc4140-g4 30000
-```
+> **重要**：Colab 单 VM 仅允许 **1 个并发 SSH 连接**（已实测），因此**先用 `colab exec`（走 Jupyter Kernel，不占 SSH 槽位）在远端后台起服务，再由 `./scripts/tunnel_g4.sh` 独占唯一 SSH 隧道**！
 
-**终端 B（在 G4 上确保装有 `websockets` 并启动临时 16 FPS 模拟推流器，推送 160 帧 50 KB 帧）**：
+**终端 A（用 `colab exec` 在 G4 后台启动 16 FPS 模拟推流器，推送 160 帧 50 KB 帧）**：
 ```bash
-colab ssh -s csc4140-g4 -- 'pip install -q websockets'
-colab ssh -s csc4140-g4 -- python3 - <<'PY'
-import asyncio, time, struct, websockets
+cat <<'PY' | colab exec -s csc4140-g4
+import asyncio, struct, subprocess, threading, time
+subprocess.run(["pip", "install", "-q", "websockets"], check=True)
+import websockets
 
 payload = bytes([128] * 50000)  # 50 KB/frame 模拟 832x480 WebP
 
@@ -150,13 +148,20 @@ async def handler(ws):
         await ws.recv()
         await asyncio.sleep(max(0.0, 1.0 / 16.0 - (time.monotonic() - t0)))
 
-async def main():
-    async with websockets.serve(handler, "127.0.0.1", 30000, max_size=2**22):
-        print("Echo WS listening on 127.0.0.1:30000", flush=True)
-        await asyncio.Future()
+def run_bg():
+    async def main():
+        async with websockets.serve(handler, "127.0.0.1", 30000, max_size=2**22):
+            await asyncio.Future()
+    asyncio.run(main())
 
-asyncio.run(main())
+threading.Thread(target=run_bg, daemon=True).start()
+print("Echo WS listening on Colab 127.0.0.1:30000")
 PY
+```
+
+**终端 B（本地建立唯一 SSH 端口转发隧道）**：
+```bash
+./scripts/tunnel_g4.sh csc4140-g4 30000
 ```
 
 **终端 C（本地测量 160 帧真实 RTT、有效 FPS 与带宽）**：
