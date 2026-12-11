@@ -1,0 +1,47 @@
+# AGENTS.md — CSC4140 Real-Time Generative Game (LingBot-World 2.0)
+
+## 1. Project Context
+- **Goal**: Build a playable, closed-loop real-time interactive generative game powered by `robbyant/lingbot-world-v2-1.3b-causal-fast` for the CSC4140 Computer Graphics Final Project (10-day sprint, 3-person team).
+- **Architecture**: Hybrid Pathway A+B — `kaarelkaarelson/lingbot-world-v2-realtime` (`sm_120`, 16+ FPS) + `LingBot-Map` streaming 3D reconstruction on Google Colab G4 (RTX PRO 6000, 96 GB VRAM), streaming via SSH-tunneled WebSocket/MessagePack to a 60 FPS local CG frontend.
+- **Key Docs**:
+  - General team/agent guides: `docs/guidance/` (`00_INDEX.md`, `01_PROJECT_WALKTHROUGH.md`, `02_AGENTS_MD_GUIDANCE.md`, `03_TEAM_DEV_SETUP.md`).
+  - Wire contract: Read `docs/protocol.md` before changing any client/server message formats.
+  - Per-member notes: `docs/<member>/` (`docs/wenhao/`, `docs/member_b/`, `docs/member_c/`).
+
+## 2. Identity, Access Control & General Commands
+- **Identify the user first**: At the start of a session, identify and remember which team member you are assisting (Wenhao / Member B / Member C) and only apply that member's environment and tool permissions.
+- **Workspace venv**: Always run Python tools from `./.venv/bin/` (`./.venv/bin/python`, `./.venv/bin/pip`, `./.venv/bin/pytest`). Never install packages into system Python.
+- **Frontend checks**: Run `npm run build` in `client/` when using the WebGL/Three.js stack.
+- **Credential boundary**: Only **Wenhao** holds Google Colab, Google Drive, Hugging Face, and 5080 server credentials; only Wenhao's Agent may invoke `./.venv/bin/colab` or `scripts/colab/`. If another member needs cloud GPU runs or credentials, instruct them to contact Wenhao via WeChat.
+- **Member entries**: Keep each member's section below concise (5–10 lines); put detailed personal notes in `docs/<member>/`.
+
+### Team Member: Wenhao
+- **Duties**: Cloud world-model backend (`server/`), `LingBot-Map` 3D recon & collision, compute orchestration, profiling. Detailed docs: `docs/wenhao/`.
+- **Local Env**: Debian 13 (Trixie), RTX 4070 Laptop (8 GB VRAM); Conda binary at `~/miniconda3/bin/conda` (not on `PATH`); workspace venv at `./.venv` (Python 3.12).
+- **SSH Key (Colab)**: `~/.ssh/colab` (pub: `~/.ssh/colab.pub`; Colab rejects `ssh-rsa`). Tunnel script: `./scripts/tunnel_g4.sh`.
+- **Colab CLI Guardrails (Wenhao's Agent ONLY)**:
+  - Check `./.venv/bin/colab usage` and `colab sessions` before allocating GPUs; always pass a named session `-s <name>` (e.g., `csc4140-g4`, `csc4140-dl`).
+  - **Cost discipline**: Use default CPU VM (`~0.08 CU/hr`) for weight downloads/file ops; request `--gpu G4` (`~10.05 CU/hr`) only for inference/3D recon/benchmarks; always run `colab stop -s <name>` when done (or use `colab run`).
+  - **NEVER invoke interactive Colab commands**: Do NOT run `colab drivemount`, `colab auth`, bare `colab ssh` (without `-- CMD`), or unpiped `colab repl` — ask Wenhao to run them in a local terminal. Pass secrets via `--env HF_TOKEN=...`, never Colab Web Secrets.
+  - **Persistent Drive cache**: Weights, prebuilt `sm_120` wheels, and `.inductor_cache` live at `/content/drive/MyDrive/Colab/CSC4140/`; always `rsync` to `/content/` NVMe before running inference.
+
+### Team Member: Member B (TBD — replace with name)
+- **Duties**: 60 FPS CG frontend (`client/`), async ring buffer/pacer, latency masking (Homography/RIFE), 3D foreground & GLSL shaders, live HUD.
+- **Local Env**: `TODO (OS, GPU, Node/Python path)` — detailed notes in `docs/member_b/`.
+- **Offline Dev**: Use `./.venv/bin/python scripts/mock_server.py` (no Colab credentials needed).
+
+### Team Member: Member C (TBD — replace with name)
+- **Duties**: Closed-loop game mechanics & state machine, `first_frame` assets (`assets/first_frames/`), VLM/Director prompts, 1.0× demo recording, SIGGRAPH report (`docs/report/`).
+- **Local Env**: `TODO (OS, Blender/LaTeX/tools)` — detailed notes in `docs/member_c/`.
+- **Offline Dev**: Use `./.venv/bin/python scripts/mock_server.py` (no Colab credentials needed).
+
+## 3. Coding & Computer Graphics Ownership Rules
+- Strictly decouple `server/` (cloud GPU inference) and `client/` (local 60 FPS CG frontend) via `docs/protocol.md`.
+- Whenever `docs/protocol.md` changes, update `scripts/mock_server.py` in the same PR/commit so teammates never get blocked.
+- Every CG core file (`camera_se3`, `ring_buffer`, GLSL shaders, Homography warping, point-cloud collision) MUST include concise mathematical derivations and coordinate-frame conventions in docstrings/comments so every member can defend them in live Q&A.
+- Never block the client render loop on network I/O or model inference.
+
+## 4. Benchmarks, Git Hygiene & Academic Integrity
+- **Real metrics only**: Never fabricate, extrapolate, or hardcode FPS, latency, or VRAM numbers. Persist raw measured outputs in `benchmarks/` with timestamps and hardware metadata.
+- **No large files or secrets in Git**: Never commit `.venv/`, `.env`, `weights/`, `wheels/`, `.inductor_cache/`, `*.pth`, `*.safetensors`, `*.onnx`, `*.mp4`, or private keys.
+- **Disclosure log**: After major AI-scaffolded modules, asset/runtime prompt iterations, or manual bug fixes, append a concise entry to `AI_Usage_Log.md`.

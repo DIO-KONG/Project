@@ -1,0 +1,37 @@
+# Virtual envs & caches
+.venv/
+__pycache__/
+*.pyc
+.inductor_cache/
+.pytest_cache/
+node_modules/
+
+# Model weights & large artifacts (stored in Google Drive)
+weights/
+wheels/
+*.pth
+*.pt
+*.safetensors
+*.onnx
+*.bin
+*.ckpt
+
+# Secrets & local configs
+.env
+.env.local
+*.pem
+*.key
+
+# Large raw captures (keep only small curated samples if needed)
+recordings/
+*.mp4
+*.mkv
+*.nsys-rep
+*.sqlite
+
+# Build artifacts & OS junk
+dist/
+build/
+*.log
+.DS_Store
+Thumbs.db

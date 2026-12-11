@@ -1,0 +1,5 @@
+# Cloud server wrapper dependencies installed on top of lingbot-world-v2-realtime (.venv on Colab G4)
+msgspec>=0.18.6
+websockets>=13.0
+pillow>=10.4.0
+pyyaml>=6.0
