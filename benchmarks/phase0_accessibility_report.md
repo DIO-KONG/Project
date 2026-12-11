@@ -27,14 +27,15 @@
 
 ---
 
-## 二、待补齐的可选 Profiling 项（可在 Phase 1 服务端首次联调时顺手采集，不阻塞开发）
+## 二、Phase 1 首次真机端到端补测结果（2026-12-11 已实测补齐）
 
-| 指标项 | 当前状态 | 计划采集时机 |
+| 指标项 | 当前状态 | 实测数值 / 备注 |
 | :--- | :--- | :--- |
-| **稳态峰值 VRAM & 剩余显存（`nvidia-smi` / `max_memory_allocated`）** | `Pending` | Phase 1 启 `ws_server.py` 时顺手在代码中打点 `torch.cuda.max_memory_allocated()` |
-| **Drive → `/content` 同步 15 GB 耗时** | `Pending` | 下次 `bootstrap_g4.sh` 时记录 `real` 时间 |
-| **SSH 隧道 16 FPS WebP 端到端 RTT / P95 抖动** | `Pending` | 直接在 Phase 1 真实 `ws_server.py` ↔ 本地客户端联调时采集（省一次合成压测 CU） |
-| **远程 RTX 5080 主机名 / Ping 延迟** | `Pending` | 0 CU，随时本地 `ssh` 补测 |
+| **稳态峰值 VRAM & 剩余显存（`nvidia-smi` / PyTorch）** | **PASS** | `nvidia-smi`: **`39,411 MiB / 97,887 MiB`（`38.5 GiB`）**；PyTorch 活跃分配峰值 **`15.11–16.89 GB`**；剩余 **`~56.5 GiB` 空闲显存** 供 Phase 3 `LingBot-Map` 同卡部署 |
+| **Drive → `/content` 权重同步与缓存打包耗时** | **PASS** | 1.3B（`6.84 GB`）：`5m 24s`（`20.14 MB/s`）；14B 共享（`11.89 GB`）：`6m 35s`（`28.71 MB/s`）；`.inductor_cache` 单文件 `tar`（`580 MB`）：打包仅 **`1.9 s`**（彻底规避 Drive FUSE 数千小文件风暴） |
+| **端到端实时 WebSocket 推流（`cloudflared`）** | **PASS** | 连续 **240 帧 `832×464` WebP (`q=72`)**：**`20.29 FPS`**、**`6.77 Mbps`**、`chunk_gen p50 = 781.91 ms`、**热重置 `639.8 ms`**、`TTFF (warm) = 1.67 s`（详见 `benchmarks/g4_ws_e2e.json`） |
+| **`colab ssh` 隧道对比（为何改用 `cloudflared`）** | **已定位并替换** | `colab ssh -L` 底层走 Jupyter WebSocket 中继，实测吞吐上限仅 **`0.14–0.38 Mbps`**（~1.2 FPS）；改用 `scripts/colab/start_tunnel.py`（`cloudflared`）后提速 **17.8×** 达 `6.77 Mbps` |
+| **远程 RTX 5080 主机名 / Ping 延迟** | `Optional` | 0 CU，后续按需本地 `ssh` 补测 |
 
 ---
 

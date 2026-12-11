@@ -49,9 +49,16 @@ rsync -ah --info=progress2 \
   "$DRIVE_BASE/weights/lingbot-world-v2-14b-causal-fast/" \
   weights/lingbot-world-v2-14b-causal-fast/
 
-if [ -d "$DRIVE_BASE/cache/inductor_cache_g4" ]; then
-  echo "Restoring cached torch.compile inductor artifacts..."
-  rsync -ah "$DRIVE_BASE/cache/inductor_cache_g4/" .inductor_cache/
+if [ -f "$DRIVE_BASE/cache/inductor_cache_g4.tar" ]; then
+  echo "Restoring cached torch.compile inductor tarball (fast single-file read)..."
+  tar -xf "$DRIVE_BASE/cache/inductor_cache_g4.tar" -C .
+elif [ -f "$DRIVE_BASE/cache/inductor_cache_g4.tar.gz" ]; then
+  echo "Restoring cached torch.compile inductor tar.gz..."
+  tar -xzf "$DRIVE_BASE/cache/inductor_cache_g4.tar.gz" -C .
+elif [ -d "$DRIVE_BASE/cache/inductor_cache_g4" ]; then
+  echo "WARN: Unpacked Drive inductor_cache_g4/ has thousands of tiny files (slow on Drive FUSE)."
+  echo "      Skipping slow FUSE rsync; after warm-up, pack a single tarball with:"
+  echo "      tar -cf $DRIVE_BASE/cache/inductor_cache_g4.tar -C $WORKDIR .inductor_cache"
 fi
 
 echo "== [5/5] Sanity check GPU & kernels =="

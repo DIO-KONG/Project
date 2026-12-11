@@ -257,17 +257,17 @@ mkdir -p weights .inductor_cache
 rsync -ah --info=progress2 "$DRIVE_BASE/weights/lingbot-world-v2-1.3b-causal-fast/" weights/lingbot-world-v2-1.3b-causal-fast/
 rsync -ah --info=progress2 "$DRIVE_BASE/weights/lingbot-world-v2-14b-causal-fast/" weights/lingbot-world-v2-14b-causal-fast/
 
-# 5. 回填 torch.compile 缓存（首次编译完记得 rsync 回 Drive！）
-if [ -d "$DRIVE_BASE/cache/inductor_cache_g4" ]; then
-  rsync -ah "$DRIVE_BASE/cache/inductor_cache_g4/" .inductor_cache/
+# 5. 回填 torch.compile 缓存（必须用单文件 tar，切勿直接对数千小文件目录 rsync 读 Drive FUSE！）
+if [ -f "$DRIVE_BASE/cache/inductor_cache_g4.tar" ]; then
+  tar -xf "$DRIVE_BASE/cache/inductor_cache_g4.tar" -C .
 fi
 ```
 
-> **极大提速小技巧**：第一次在 G4 上跑完 `lingbot clip --frame_num 49 --bench`（编译耗时 ~2.5 分钟）后，执行一次：
+> **极大提速小技巧（单文件 Tarball 避坑）**：Google Drive FUSE 遍历数千个小文件极慢且易触发 SSH 空闲断线。第一次在 G4 上编译完成后，把 `.inductor_cache` **打包成单个 `.tar` 文件**存回 Drive（并可删掉旧的散文件目录）：
 > ```bash
-> rsync -ah /content/lingbot-world-v2-realtime/.inductor_cache/ /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4/
+> tar -cf /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4.tar -C /content/lingbot-world-v2-realtime .inductor_cache
 > ```
-> 之后每次重开 G4 会话，只要回填 `.inductor_cache`，冷启动时间就会直接从 2.5 分钟降到 **~35 秒**！
+> 之后每次重开 G4，单文件 `tar -xf` 仅需 **~1–2 秒** 即可恢复编译缓存，把冷启动从 4 分钟压回 ~35–80 秒！
 
 ---
 

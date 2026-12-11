@@ -30,7 +30,7 @@ log = logging.getLogger("server.ws_server")
 class RealtimeStreamingServer:
     """Bridges the persistent `WorldEngine` thread to a WebSocket client with drop-oldest backpressure."""
 
-    def __init__(self, engine: WorldEngine, max_send_queue: int = 32) -> None:
+    def __init__(self, engine: WorldEngine, max_send_queue: int = 8) -> None:
         self.engine = engine
         self.max_send_queue = max_send_queue
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -80,14 +80,11 @@ class RealtimeStreamingServer:
             self._dropped_ws_frames += 1
 
     async def handle_client(self, ws: Any) -> None:
-        # Single active player session: gracefully detach any stale connection without restarting model
+        # Single active player session: immediately detach any stale connection without blocking
         prev_ws = self._active_ws
         if prev_ws is not None and prev_ws is not ws:
             log.info("Replacing previous active WebSocket client")
-            try:
-                await prev_ws.close(code=1000, reason="superseded by new client")
-            except Exception:
-                pass
+            asyncio.create_task(self._close_quietly(prev_ws))
 
         send_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=self.max_send_queue)
         self._active_ws = ws
@@ -161,6 +158,13 @@ class RealtimeStreamingServer:
                 self._active_ws = None
                 self._active_queue = None
 
+    @staticmethod
+    async def _close_quietly(ws: Any) -> None:
+        try:
+            await asyncio.wait_for(ws.close(code=1000, reason="superseded by new client"), timeout=2.0)
+        except Exception:
+            pass
+
     def _handle_event(self, msg: dict[str, Any]) -> None:
         kind = msg.get("kind")
         event_id = msg.get("event_id")
@@ -196,7 +200,14 @@ async def serve_forever(cfg: EngineConfig, host: str, port: int, metrics_out: st
 
     log.info("WebSocket server listening on ws://%s:%d/v1/realtime_video/generate", host, port)
     try:
-        async with websockets.serve(srv.handle_client, host, port, max_size=2**23):
+        async with websockets.serve(
+            srv.handle_client,
+            host,
+            port,
+            max_size=2**23,
+            ping_interval=30,
+            ping_timeout=60,
+        ):
             await asyncio.Future()
     finally:
         engine.close()

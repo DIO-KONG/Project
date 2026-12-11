@@ -1,0 +1,17 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "url": "wss://annual-bedford-losses-bless.trycloudflare.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 240,
+  "ttff_ms": 1669.15,
+  "effective_fps": 20.29,
+  "frame_interval_p50_ms": 13.31,
+  "frame_interval_p95_ms": 399.73,
+  "chunk_gen_p50_ms": 781.91,
+  "encode_p50_ms": 26.63,
+  "frame_size_avg_kb": 42.71,
+  "bandwidth_mbps": 6.77,
+  "vram_max_gb": 15.11,
+  "reset_latency_ms": 639.8,
+  "timestamp_utc": "2026-12-11T08:43:09Z"
+}

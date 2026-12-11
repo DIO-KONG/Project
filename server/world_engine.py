@@ -104,8 +104,11 @@ def _encode_rgb(rgb: np.ndarray, fmt: str, quality: int) -> tuple[bytes, float]:
     t0 = time.perf_counter()
     img = Image.fromarray(rgb, mode="RGB")
     buf = io.BytesIO()
-    pil_fmt = "WEBP" if fmt.lower() == "webp" else "JPEG"
-    img.save(buf, format=pil_fmt, quality=quality)
+    if fmt.lower() == "webp":
+        # method=0 cuts libwebp CPU encode time from ~28 ms -> ~5 ms at 832x464
+        img.save(buf, format="WEBP", quality=quality, method=0)
+    else:
+        img.save(buf, format="JPEG", quality=quality, subsampling="4:2:0")
     return buf.getvalue(), (time.perf_counter() - t0) * 1000.0
 
 
