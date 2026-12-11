@@ -1,0 +1,253 @@
+"""Real-time WebSocket + MessagePack streaming server implementing docs/protocol.md (v0.1).
+
+Runs on Colab G4 (wrapping `lingbot-world-v2-realtime`) or locally with `--backend dry`.
+Clients connect over SSH tunnel (`./scripts/tunnel_g4.sh`) to:
+    ws://127.0.0.1:30000/v1/realtime_video/generate
+
+Usage (Colab G4):
+    python -m server.ws_server --backend lingbot --host 127.0.0.1 --port 30000
+Usage (Local CPU smoke test):
+    ./.venv/bin/python -m server.ws_server --backend dry --host 127.0.0.1 --port 30000
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+import msgspec.msgpack
+import websockets
+
+from .world_engine import EncodedFramePacket, EngineConfig, WorldEngine
+
+log = logging.getLogger("server.ws_server")
+
+
+class RealtimeStreamingServer:
+    """Bridges the persistent `WorldEngine` thread to a WebSocket client with drop-oldest backpressure."""
+
+    def __init__(self, engine: WorldEngine, max_send_queue: int = 32) -> None:
+        self.engine = engine
+        self.max_send_queue = max_send_queue
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._active_queue: asyncio.Queue[bytes] | None = None
+        self._active_ws: Any = None
+        self._dropped_ws_frames = 0
+        self.engine.register_frame_callback(self._on_engine_frame)
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def _on_engine_frame(self, pkt: EncodedFramePacket) -> None:
+        """Called from WorldEngine's host thread; enqueues MessagePack bytes without blocking GPU."""
+        loop = self._loop
+        q = self._active_queue
+        if loop is None or q is None or loop.is_closed():
+            return
+        payload = msgspec.msgpack.encode(
+            {
+                "type": "frame",
+                "chunk_id": pkt.chunk_id,
+                "frame_idx_in_chunk": pkt.frame_idx_in_chunk,
+                "frame_id": pkt.frame_id,
+                "format": pkt.fmt,
+                "image_bytes": pkt.image_bytes,
+                "pose_c2w": pkt.pose_c2w,
+                "telemetry": {
+                    "chunk_gen_ms": pkt.chunk_gen_ms,
+                    "encode_ms": pkt.encode_ms,
+                    "server_ts_ms": pkt.server_ts_ms,
+                    "vram_used_gb": pkt.vram_used_gb,
+                },
+            }
+        )
+        loop.call_soon_threadsafe(self._enqueue_drop_oldest, q, payload)
+
+    def _enqueue_drop_oldest(self, q: asyncio.Queue[bytes], payload: bytes) -> None:
+        if q.full():
+            try:
+                q.get_nowait()
+                self._dropped_ws_frames += 1
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            self._dropped_ws_frames += 1
+
+    async def handle_client(self, ws: Any) -> None:
+        # Single active player session: gracefully detach any stale connection without restarting model
+        prev_ws = self._active_ws
+        if prev_ws is not None and prev_ws is not ws:
+            log.info("Replacing previous active WebSocket client")
+            try:
+                await prev_ws.close(code=1000, reason="superseded by new client")
+            except Exception:
+                pass
+
+        send_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=self.max_send_queue)
+        self._active_ws = ws
+        self._active_queue = send_q
+        initialized = asyncio.Event()
+        stop_event = asyncio.Event()
+
+        async def recv_loop() -> None:
+            try:
+                async for raw in ws:
+                    if not isinstance(raw, (bytes, bytearray)):
+                        continue
+                    msg = msgspec.msgpack.decode(raw)
+                    mtype = msg.get("type")
+                    if mtype == "init":
+                        first_frame = msg.get("first_frame")
+                        if first_frame is not None and not isinstance(first_frame, (bytes, bytearray)):
+                            first_frame = None
+                        self.engine.configure_session(
+                            prompt=msg.get("prompt"),
+                            first_frame_bytes=bytes(first_frame) if first_frame else None,
+                            output_format=msg.get("realtime_output_format"),
+                            output_quality=msg.get("output_compression"),
+                        )
+                        ready_msg = msgspec.msgpack.encode(
+                            {
+                                "type": "ready",
+                                "engine": (
+                                    "lingbot-world-v2-realtime"
+                                    if self.engine.cfg.backend == "lingbot"
+                                    else "dry"
+                                ),
+                                "width": self.engine.width,
+                                "height": self.engine.height,
+                                "fps": self.engine.cfg.fps,
+                                "chunk_frames": self.engine.frames_per_chunk,
+                                "warm": self.engine.is_warm,
+                                "server_ts_ms": int(time.time() * 1000),
+                            }
+                        )
+                        await ws.send(ready_msg)
+                        initialized.set()
+                    elif mtype == "event":
+                        self._handle_event(msg)
+                    elif mtype == "reset":
+                        self.engine.reset_level()
+            except websockets.ConnectionClosed:
+                pass
+            except Exception:
+                log.exception("Error in WebSocket recv_loop")
+            finally:
+                stop_event.set()
+                initialized.set()
+
+        async def send_loop() -> None:
+            await initialized.wait()
+            while not stop_event.is_set():
+                try:
+                    data = await asyncio.wait_for(send_q.get(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    await ws.send(data)
+                except websockets.ConnectionClosed:
+                    break
+
+        try:
+            await asyncio.gather(recv_loop(), send_loop())
+        finally:
+            if self._active_ws is ws:
+                self._active_ws = None
+                self._active_queue = None
+
+    def _handle_event(self, msg: dict[str, Any]) -> None:
+        kind = msg.get("kind")
+        event_id = msg.get("event_id")
+        payload = msg.get("payload") or {}
+        if kind == "camera_actions":
+            transitions = payload.get("transitions") or []
+            if transitions:
+                actions = transitions[-1].get("actions") or []
+                self.engine.control.update_actions(actions, event_id=event_id)
+            if "mouse_dx" in payload or "mouse_dy" in payload:
+                self.engine.control.add_mouse_delta(
+                    payload.get("mouse_dx", 0.0), payload.get("mouse_dy", 0.0)
+                )
+        elif kind == "se3_pose":
+            poses = payload.get("poses_c2w") or []
+            intrinsics = payload.get("intrinsics")
+            if poses:
+                self.engine.control.update_se3_poses(poses, intrinsics=intrinsics, event_id=event_id)
+        elif kind == "composite_input":
+            cam_actions = payload.get("camera_actions")
+            if cam_actions:
+                self.engine.control.update_per_slot_actions(cam_actions, event_id=event_id)
+            prompt = payload.get("prompt")
+            if prompt:
+                self.engine.update_dynamic_prompt(str(prompt))
+
+
+async def serve_forever(cfg: EngineConfig, host: str, port: int, metrics_out: str | None = None) -> None:
+    engine = WorldEngine(cfg)
+    engine.build_and_start()
+    srv = RealtimeStreamingServer(engine)
+    srv.attach_loop(asyncio.get_running_loop())
+
+    log.info("WebSocket server listening on ws://%s:%d/v1/realtime_video/generate", host, port)
+    try:
+        async with websockets.serve(srv.handle_client, host, port, max_size=2**23):
+            await asyncio.Future()
+    finally:
+        engine.close()
+        if metrics_out:
+            summary = {
+                "backend": cfg.backend,
+                "width": engine.width,
+                "height": engine.height,
+                "total_frames_emitted": engine.total_frames_emitted,
+                "peak_vram_gb": engine.peak_vram_gb,
+                "dropped_ws_frames": srv._dropped_ws_frames,
+                "timestamp_s": time.time(),
+            }
+            Path(metrics_out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="CSC4140 LingBot-World 2.0 WebSocket Streaming Server")
+    parser.add_argument("--backend", choices=["lingbot", "dry"], default="lingbot")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=30000)
+    parser.add_argument("--lingbot-repo", default="/content/lingbot-world-v2-realtime")
+    parser.add_argument("--ckpt-dir", default="")
+    parser.add_argument("--assets-dir", default="")
+    parser.add_argument("--action-path", default="")
+    parser.add_argument("--default-image", default="")
+    parser.add_argument("--preset", choices=["fast", "exact"], default="fast")
+    parser.add_argument("--frame-num", type=int, default=2401)
+    parser.add_argument("--quality", type=int, default=88)
+    parser.add_argument("--dry-chunk-seconds", type=float, default=0.25)
+    parser.add_argument("--metrics-out", default=None)
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    cfg = EngineConfig(
+        backend=args.backend,
+        lingbot_repo=args.lingbot_repo,
+        ckpt_dir=args.ckpt_dir,
+        assets_dir=args.assets_dir,
+        action_path=args.action_path,
+        default_image=args.default_image,
+        preset=args.preset,
+        frame_num=args.frame_num,
+        output_quality=args.quality,
+        dry_chunk_seconds=args.dry_chunk_seconds,
+    )
+    try:
+        asyncio.run(serve_forever(cfg, args.host, args.port, metrics_out=args.metrics_out))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

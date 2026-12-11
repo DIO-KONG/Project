@@ -26,27 +26,21 @@
 
 ---
 
-## 二、开写代码前 15 分钟团队对齐清单（3 人一起拍板）
+## 二、技术栈决策与团队边界说明
 
-建议今天立刻拉 15 分钟短会定下 3 件事，锁定后三天内不反复修改：
-
-1. **前端渲染技术栈（二选一，强烈推荐选项 A）**：
-   - **选项 A（推荐）：WebGL2 + Three.js + Vite + TypeScript（`client/`）**
-     - 优势：三位同学无论 Windows/macOS/Debian 13 浏览器即开即玩、零驱动坑；原生 60 FPS WebGL2 + GLSL `ShaderMaterial`；Three.js 内置 3D 前景模型/粒子/点云 `Points`（天然适合 3D 雷达小地图！）；OBS 录屏极稳。
-     - 唯一注意：浏览器直连 `ws://127.0.0.1:30000/v1/realtime_video/generate`，需确保 `ws_server.py` 接受浏览器 WebSocket 二进制帧（`websockets` 原生支持，无需额外 CORS）。
-   - **选项 B：Python ModernGL + Pygame-CE**
-     - 优势：纯 Python，与 `scripts/mock_server.py` 共用数据结构。
-     - 劣势：队友若用 macOS/Windows，OpenGL 上下文与高 DPI/录屏适配成本更高。
-2. **游戏核心主题与闭环规则**：
-   - 推荐直接采用 [`01_PROJECT_WALKTHROUGH.md`](./01_PROJECT_WALKTHROUGH.md) 中的 **《Aether Recon / 神经异星勘探》**（3D 探索覆盖率 + 扫描 3 处遗物 + 点云碰撞扣血/护盾 + 动态 Prompt 天气演变 + 胜负/重置），也可按团队兴趣微调题材（如“赛博峡谷探测器”、“遗迹魔法勘探”），只要保留**相同的数据闭环接口**。
-3. **冻结 `docs/protocol.md` v0.1**：
-   - 确认消息类型：`init` / `event`（`camera_actions`, `se3_pose`, `composite_input`）/ `reset` ↔ `ready` / `frame` / `map_update` / `game_state`。
+1. **前端渲染技术栈（已确定）**：**WebGL2 + Three.js + Vite + TypeScript**（`client/`）
+   - 跨 Windows / macOS / Debian 13 浏览器原生 60 FPS 零驱动运行；
+   - 原生支持 GLSL `ShaderMaterial`、3D 前景网格/粒子及 `THREE.Points`（天然契合 3D 点云雷达小地图）；
+   - 浏览器通过 `@msgpack/msgpack` + 原生 `WebSocket` 直连 `ws://127.0.0.1:30000/v1/realtime_video/generate`。
+2. **协议契约与自主权边界**：
+   - **唯一强约束**：[`../protocol.md`](../protocol.md) 定义的 WebSocket + MessagePack 通信接口与核心评分交付要求。
+   - **线 B（前端 CG）与线 C（玩法 / 资产 / 报告）的具体模块划分、视觉风格、Shader 效果、关卡题材与状态机细节均由各自负责人完全自主合理安排设计**；下文所列内容为参考建议与接口验收基准，不限制创意发挥。
 
 ---
 
 ## 三、Phase 1–2 三线并行开发任务书（Day 2 – Day 3）
 
-### 线 A：云端实时推流引擎（负责人：Wenhao，目录：`server/`）
+### 线 A：云端实时推流引擎（负责人：Wenhao，目录：`server/` — 立即推进）
 
 **目标**：将 `lingbot-world-v2-realtime` 封装为常驻 WebSocket + MessagePack 服务端，打通 **G4 → SSH 隧道 → 本地客户端** 真实推流闭环。
 
@@ -72,12 +66,14 @@
 
 ---
 
-### 线 B：60 FPS 异步 CG 前端与相机运动学（负责人：Member B，目录：`client/`）
+### 线 B：60 FPS 异步 CG 前端与相机运动学（负责人：Member B，目录：`client/` — 负责人自主设计）
 
-**目标**：基于 `scripts/mock_server.py`（**0 CU 消耗，随时离线开发**）完成 60 FPS 前端骨架、异步缓冲、$SE(3)$ 相机与实时性能 HUD。
+> **技术栈已定**：**WebGL2 + Three.js + Vite + TypeScript**。以下模块拆分与交互设计为参考方案，**具体架构、Shader 创意、HUD 样式与 3D 前景由线 B 负责人自行合理安排**，只需遵守 [`../protocol.md`](../protocol.md) 通信契约即可无缝对接线 A。
+
+**参考目标**：基于 `scripts/mock_server.py`（**0 CU 消耗，随时离线开发**）完成 60 FPS 前端骨架、异步缓冲、$SE(3)$ 相机与实时性能 HUD。
 
 1. **脚手架初始化**：
-   - 若选 Three.js：`npm create vite@latest client -- --template vanilla-ts`，安装 `three @types/three @msgpack/msgpack`。
+   - `npm create vite@latest client -- --template vanilla-ts`，安装 `three @types/three @msgpack/msgpack`。
    - 启动本地 `./.venv/bin/python scripts/mock_server.py --port 30000 --fps 16` 作为开发后端。
 2. **异步环形缓冲与帧节拍器（`client/src/ring_buffer.ts`）**：
    - WebSocket `onmessage` 解码 MessagePack，将 WebP `Blob` 异步转 `ImageBitmap`（不阻塞主线程），写入有界环形队列（容量 32–48 帧，满则 Drop-oldest 并统计 `dropped_frames`）。
@@ -100,9 +96,11 @@
 
 ---
 
-### 线 C：关卡种子资产、玩法状态机与报告骨架（负责人：Member C，目录：`assets/`, `docs/report/`）
+### 线 C：关卡种子资产、玩法状态机与报告骨架（负责人：Member C，目录：`assets/`, `docs/report/` — 负责人自主设计）
 
-**目标**：产出高质量关卡 `first_frame`、定义闭环规则并准备早期报告资产，避免后期赶工。
+> 以下玩法设定与关卡排布为参考方案，**具体游戏题材、关卡艺术风格、闭环胜负机制与报告结构由线 C 负责人自行合理安排**，只需保证协议字段与 [`../protocol.md`](../protocol.md) 对齐（如有新字段需求可随时协同更新协议）。
+
+**参考目标**：产出高质量关卡 `first_frame`、定义闭环规则并准备早期报告资产，避免后期赶工。
 
 1. **自定义关卡锚点图（`assets/first_frames/`）**：
    - 使用 Blender 搭建简易白模/渲染或文生图工具制作 **3 套风格鲜明的 `832×464` 种子图**（例如：`level_01_ruins.jpg` 浮空遗迹、`level_02_canyon.jpg` 异星峡谷、`level_03_cyber.jpg` 赛博地下通道），配套 `level_XX.yaml`（含初始 Prompt、3 个待发现目标描述、2 条阶段演变 Prompt）。

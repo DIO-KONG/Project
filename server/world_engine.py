@@ -1,0 +1,462 @@
+"""Persistent real-time world-model inference engine wrapping `lingbot-world-v2-realtime`.
+
+Key architectural guarantees (informed by Phase 0 Colab G4 benchmarks):
+1. Single long-lived compiled pipeline: `build_pipe()` + initial warm-up runs ONCE per server
+   process (avoiding the ~80 s warm-up or ~250 s cold compile on every client reconnect/reset).
+2. Hot rollout switching (< 2 s): Client `init`, `reset`, or dynamic `composite_input(prompt=...)`
+   raises `RolloutReset` at the next chunk boundary, swaps `first_frame` (or anchors on the last
+   generated RGB frame for seamless mid-session prompt transitions!) and resumes immediately.
+3. Non-blocking frame delivery: Follows `LiveSource`'s pinned-buffer + CUDA-event + host-thread
+   pattern, encoding WebP/JPEG asynchronously in a small thread pool so I/O never stalls the GPU.
+4. Dry backend (`backend="dry"`): Runs the full multi-threaded chunk/sink/encoder pipeline on CPU
+   with synthetic frames for local CI & development without requiring a GPU or weights.
+"""
+from __future__ import annotations
+
+import io
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+from PIL import Image
+
+from .control import ControlRolloutReset, StreamingControl
+
+log = logging.getLogger("server.world_engine")
+
+
+@dataclass
+class EncodedFramePacket:
+    """Ready-to-send frame payload emitted by WorldEngine."""
+
+    chunk_id: int
+    frame_idx_in_chunk: int
+    frame_id: int
+    fmt: str
+    image_bytes: bytes
+    pose_c2w: list[list[float]]
+    chunk_gen_ms: float
+    encode_ms: float
+    server_ts_ms: int
+    vram_used_gb: float
+    rgb_preview: np.ndarray | None = None  # optional hook for 3D recon / VLM sidecars
+
+
+@dataclass
+class EngineConfig:
+    backend: str = "lingbot"  # "lingbot" (Colab G4 GPU) or "dry" (CPU test stand-in)
+    lingbot_repo: str = "/content/lingbot-world-v2-realtime"
+    ckpt_dir: str = ""
+    assets_dir: str = ""
+    action_path: str = ""
+    default_image: str = ""
+    default_prompt: str = (
+        "Ancient floating stone ruins above glowing clouds, crisp directional lighting."
+    )
+    preset: str = "fast"
+    chunk_size: int = 4
+    frame_num: int = 2401  # 150 chunks = 2.5 minutes uninterrupted rollout per level
+    seed: int = 42
+    shift: float = 5.0
+    max_area: int = 480 * 832
+    width: int = 832
+    height: int = 464
+    fps: int = 16
+    output_format: str = "webp"
+    output_quality: int = 88
+    dry_chunk_seconds: float = 0.25
+
+
+def _query_vram_gb() -> tuple[float, float]:
+    """Return `(allocated_gb, peak_allocated_gb)` on CUDA device 0, or `(0.0, 0.0)` on CPU."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            alloc = torch.cuda.memory_allocated(0) / (1024**3)
+            peak = torch.cuda.max_memory_allocated(0) / (1024**3)
+            return round(alloc, 2), round(peak, 2)
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+def _make_default_pil_image(width: int, height: int) -> Image.Image:
+    """Create a deterministic gradient fallback seed image if no file is provided."""
+    y = np.linspace(25, 95, height, dtype=np.uint8)[:, None]
+    x = np.linspace(30, 140, width, dtype=np.uint8)[None, :]
+    r = np.broadcast_to(y, (height, width))
+    g = np.broadcast_to((x // 2 + y // 2).astype(np.uint8), (height, width))
+    b = np.broadcast_to(x, (height, width))
+    rgb = np.stack([r, g, b], axis=-1)
+    return Image.fromarray(rgb, mode="RGB")
+
+
+def _encode_rgb(rgb: np.ndarray, fmt: str, quality: int) -> tuple[bytes, float]:
+    t0 = time.perf_counter()
+    img = Image.fromarray(rgb, mode="RGB")
+    buf = io.BytesIO()
+    pil_fmt = "WEBP" if fmt.lower() == "webp" else "JPEG"
+    img.save(buf, format=pil_fmt, quality=quality)
+    return buf.getvalue(), (time.perf_counter() - t0) * 1000.0
+
+
+class _DryPipeline:
+    """Lightweight CPU stand-in matching LingBotWorldPipeline's generate/frame_sink/pose_provider API."""
+
+    def __init__(self, width: int = 832, height: int = 464, chunk_seconds: float = 0.25):
+        self.width = width
+        self.height = height
+        self.chunk_seconds = chunk_seconds
+        self.frame_sink = None
+        self.pose_provider = None
+        self.chunk_gate = None
+
+    def generate(self, prompt: str, img: Image.Image, action_path: str, chunk_size: int = 4, frame_num: int = 361, **_kw):
+        n_chunks = max(2, ((frame_num - 1) // 4 + 1) // chunk_size)
+        base = np.asarray(img.resize((self.width, self.height)), dtype=np.float32) / 127.5 - 1.0
+        for c in range(n_chunks):
+            if self.chunk_gate is not None:
+                self.chunk_gate(c)
+            t0 = time.monotonic()
+            rel = None
+            if self.pose_provider is not None:
+                rel = self.pose_provider(c, chunk_size)
+            time.sleep(self.chunk_seconds)
+            n = 4 * (chunk_size - 1) + 1 if c == 0 else chunk_size * 4
+            # Shift pattern gently based on chunk & pose translation so frames visibly respond to input
+            shift_x = int((c * 7) + (rel[-1, 0, 3] * 25 if rel is not None else 0))
+            rolled = np.roll(base, shift_x, axis=1)
+            frames = np.repeat(rolled.transpose(2, 0, 1)[:, None, :, :], n, axis=1)  # [3, F, H, W]
+            if self.frame_sink is not None:
+                off = 0
+                for li in range(chunk_size):
+                    k = 1 if (c == 0 and li == 0) else 4
+                    self.frame_sink(c, frames[:, off : off + k], None, t0, off)
+                    off += k
+        return None
+
+
+class WorldEngine:
+    """Long-lived world-model inference worker with hot session/level/prompt switching."""
+
+    def __init__(self, config: EngineConfig) -> None:
+        self.cfg = config
+        self.control = StreamingControl(fps=float(config.fps), slots=config.chunk_size)
+        self.frames_per_chunk = 4 * config.chunk_size
+        self.width = config.width
+        self.height = config.height
+
+        self._pipe: Any = None
+        self._torch: Any = None
+        self._reset_exc_cls: type[Exception] = ControlRolloutReset
+        self._output_format = config.output_format
+        self._output_quality = config.output_quality
+
+        self._active_prompt = config.default_prompt
+        self._base_prompt = config.default_prompt
+        self._active_img = self._load_initial_image()
+        self._base_img = self._active_img.copy()
+        self._last_rgb: np.ndarray | None = None
+        self._state_lock = threading.Lock()
+
+        self._pending_gpu: queue.Queue = queue.Queue()
+        self._encoder_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webp-enc")
+        self._frame_callbacks: list[Callable[[EncodedFramePacket], None]] = []
+        self._chunk_3d_callbacks: list[Callable[[int, np.ndarray, list[list[float]]], None]] = []
+
+        self._closed = threading.Event()
+        self._warm_ready = threading.Event()
+        self._running = False
+        self._gen_thread: threading.Thread | None = None
+        self._host_thread: threading.Thread | None = None
+
+        self._chunk_base = 0
+        self._rollout_chunks = 0
+        self._rollouts = 0
+        self._last_chunk_t0: float | None = None
+        self._last_chunk_gen_ms: float = 0.0
+        self.error: BaseException | None = None
+        self.total_frames_emitted = 0
+        self.peak_vram_gb = 0.0
+
+    def _load_initial_image(self) -> Image.Image:
+        if self.cfg.default_image and os.path.isfile(self.cfg.default_image):
+            return Image.open(self.cfg.default_image).convert("RGB")
+        example_img = Path(self.cfg.lingbot_repo) / "examples/03/image.jpg"
+        if example_img.is_file():
+            return Image.open(example_img).convert("RGB")
+        return _make_default_pil_image(self.cfg.width, self.cfg.height)
+
+    def register_frame_callback(self, cb: Callable[[EncodedFramePacket], None]) -> None:
+        self._frame_callbacks.append(cb)
+
+    def register_3d_callback(self, cb: Callable[[int, np.ndarray, list[list[float]]], None]) -> None:
+        """Hook for Phase 3 streaming 3D reconstruction (`LingBot-Map`) on chunk keyframes."""
+        self._chunk_3d_callbacks.append(cb)
+
+    @property
+    def is_warm(self) -> bool:
+        return self._warm_ready.is_set()
+
+    def build_and_start(self) -> None:
+        """Build the persistent pipeline once and start the background generation/host loops."""
+        if self._running:
+            return
+        if self.cfg.backend == "dry":
+            self._pipe = _DryPipeline(
+                width=self.cfg.width,
+                height=self.cfg.height,
+                chunk_seconds=self.cfg.dry_chunk_seconds,
+            )
+            self._reset_exc_cls = ControlRolloutReset
+            self.control.reset_exc_cls = ControlRolloutReset
+            self._warm_ready.set()
+            log.info("WorldEngine started in DRY mode (%dx%d @ %d FPS)", self.width, self.height, self.cfg.fps)
+        else:
+            self._build_lingbot_pipe()
+
+        self._pipe.frame_sink = self._sink
+        self._pipe.pose_provider = self.control.make_pose_provider()
+        self._pipe.chunk_gate = self._chunk_gate
+
+        self._running = True
+        self._host_thread = threading.Thread(target=self._host_loop, name="world-host", daemon=True)
+        self._gen_thread = threading.Thread(target=self._gen_loop, name="world-gen", daemon=True)
+        self._host_thread.start()
+        self._gen_thread.start()
+
+    def _build_lingbot_pipe(self) -> None:
+        repo = os.path.abspath(self.cfg.lingbot_repo)
+        if repo not in sys.path:
+            sys.path.insert(0, repo)
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(repo, ".inductor_cache"))
+        os.environ["PATH"] = "/usr/local/cuda/bin:" + os.environ.get("PATH", "")
+
+        import torch
+        from lingbot.play.control import RolloutReset as UpstreamRolloutReset
+        from lingbot.play.live import build_pipe, output_size
+
+        self._torch = torch
+        self._reset_exc_cls = UpstreamRolloutReset
+        self.control.reset_exc_cls = UpstreamRolloutReset
+
+        ckpt_dir = self.cfg.ckpt_dir or os.path.join(repo, "weights/lingbot-world-v2-1.3b-causal-fast")
+        assets_dir = self.cfg.assets_dir or os.path.join(repo, "weights/lingbot-world-v2-14b-causal-fast")
+        if not self.cfg.action_path:
+            self.cfg.action_path = os.path.join(repo, "examples/03")
+
+        self.width, self.height = output_size(*self._active_img.size, max_area=self.cfg.max_area)
+        t0 = time.monotonic()
+        self._pipe = build_pipe(ckpt_dir, assets_dir, preset=self.cfg.preset)
+        alloc, peak = _query_vram_gb()
+        self.peak_vram_gb = max(self.peak_vram_gb, peak)
+        log.info(
+            "LingBot-World 2.0 pipeline built in %.1fs (%dx%d, VRAM alloc=%.2f GB, peak=%.2f GB)",
+            time.monotonic() - t0,
+            self.width,
+            self.height,
+            alloc,
+            peak,
+        )
+
+    def configure_session(
+        self,
+        *,
+        prompt: str | None = None,
+        first_frame_bytes: bytes | None = None,
+        output_format: str | None = None,
+        output_quality: int | None = None,
+    ) -> None:
+        """Apply client `init` settings and hot-switch the rollout without recompiling."""
+        with self._state_lock:
+            if output_format:
+                self._output_format = output_format.lower()
+            if output_quality is not None:
+                self._output_quality = int(output_quality)
+        self.control.request_rollout_switch(
+            prompt=prompt,
+            image_bytes=first_frame_bytes,
+            preserve_last_frame=False,
+            reason="client_init",
+        )
+
+    def update_dynamic_prompt(self, prompt: str) -> None:
+        """Seamless mid-session prompt intervention anchored on the player's latest generated frame."""
+        self.control.request_rollout_switch(
+            prompt=prompt,
+            image_bytes=None,
+            preserve_last_frame=True,
+            reason="dynamic_prompt",
+        )
+
+    def reset_level(self) -> None:
+        """Reset rollout back to the current level's original `first_frame` and prompt."""
+        with self._state_lock:
+            base_prompt = self._base_prompt
+        self.control.request_rollout_switch(
+            prompt=base_prompt,
+            image_bytes=None,
+            preserve_last_frame=False,
+            reason="level_reset",
+        )
+
+    def _apply_pending_switch(self) -> None:
+        sw = self.control.consume_rollout_switch()
+        if sw is None:
+            return
+        with self._state_lock:
+            if sw.image_bytes:
+                img = Image.open(io.BytesIO(sw.image_bytes)).convert("RGB")
+                self._base_img = img
+                self._active_img = img
+            elif sw.preserve_last_frame and self._last_rgb is not None:
+                self._active_img = Image.fromarray(self._last_rgb, mode="RGB")
+            else:
+                self._active_img = self._base_img.copy()
+
+            if sw.prompt:
+                self._active_prompt = sw.prompt
+                if not sw.preserve_last_frame:
+                    self._base_prompt = sw.prompt
+        if not sw.preserve_last_frame:
+            self.control.reset_pose()
+        log.info("Applied hot rollout switch (%s) | prompt=%.64s", sw.reason, self._active_prompt)
+
+    def _chunk_gate(self, chunk_id: int) -> None:
+        if self._closed.is_set():
+            raise self._reset_exc_cls("engine_closed")
+        if self.control.has_pending_switch() and chunk_id > 0:
+            raise self._reset_exc_cls("pending_switch")
+
+    def _gen_loop(self) -> None:
+        try:
+            while not self._closed.is_set():
+                self._apply_pending_switch()
+                with self._state_lock:
+                    prompt = self._active_prompt
+                    img = self._active_img.copy()
+                seed = self.cfg.seed + self._rollouts
+                try:
+                    self._pipe.generate(
+                        prompt,
+                        img,
+                        action_path=self.cfg.action_path or ".",
+                        chunk_size=self.cfg.chunk_size,
+                        max_area=self.cfg.max_area,
+                        frame_num=self.cfg.frame_num,
+                        shift=self.cfg.shift,
+                        seed=seed,
+                        offload_model=False,
+                    )
+                except (self._reset_exc_cls, ControlRolloutReset) as exc:
+                    if self._closed.is_set():
+                        break
+                    log.info("Rollout %d unwound cleanly (%s)", self._rollouts, exc)
+                self._rollouts += 1
+                self._chunk_base += self._rollout_chunks
+                self._rollout_chunks = 0
+        except BaseException as exc:
+            log.exception("WorldEngine generation thread crashed")
+            self.error = exc
+        finally:
+            self._pending_gpu.put(None)
+
+    def _sink(self, chunk_id: int, fr: Any, stream: Any, chunk_gen_start: float, frame_offset: int = 0) -> None:
+        """Non-blocking GPU/CPU sink invoked by pipeline per latent (LINGBOT_DECODE_FIRST=1)."""
+        self._rollout_chunks = max(self._rollout_chunks, chunk_id + 1)
+        global_chunk_id = self._chunk_base + chunk_id
+
+        if self._torch is not None and hasattr(fr, "is_cuda") and fr.is_cuda:
+            torch = self._torch
+            with torch.cuda.stream(stream):
+                u8 = fr.permute(1, 2, 3, 0).add(1.0).mul(127.5).round_().clamp_(0, 255).to(torch.uint8)
+                host_buf = torch.empty(u8.shape, dtype=torch.uint8, pin_memory=True)
+                host_buf.copy_(u8, non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record(stream)
+            self._pending_gpu.put((global_chunk_id, host_buf, ev, chunk_gen_start, frame_offset))
+        else:
+            # Dry / CPU tensor or numpy array [C, F, H, W] in [-1, 1]
+            arr = fr.detach().cpu().numpy() if hasattr(fr, "detach") else np.asarray(fr)
+            u8 = np.clip(np.round((np.transpose(arr, (1, 2, 3, 0)) + 1.0) * 127.5), 0, 255).astype(np.uint8)
+            self._pending_gpu.put((global_chunk_id, u8, None, chunk_gen_start, frame_offset))
+
+    def _host_loop(self) -> None:
+        warm_target = max(6, 18 // self.cfg.chunk_size + 2)
+        while True:
+            item = self._pending_gpu.get()
+            if item is None:
+                break
+            global_chunk_id, buf, ev, t0, off = item
+            if ev is not None:
+                ev.synchronize()
+                rgb_batch = buf.numpy()
+            else:
+                rgb_batch = buf
+
+            if off == 0:
+                if self._last_chunk_t0 is not None:
+                    self._last_chunk_gen_ms = (t0 - self._last_chunk_t0) * 1000.0
+                self._last_chunk_t0 = t0
+                if not self._warm_ready.is_set() and global_chunk_id >= warm_target:
+                    self._warm_ready.set()
+                    log.info("WorldEngine warm-up completed at chunk %d", global_chunk_id)
+
+            alloc_gb, peak_gb = _query_vram_gb()
+            self.peak_vram_gb = max(self.peak_vram_gb, peak_gb)
+            pose_c2w = self.control.get_current_pose_c2w()
+
+            with self._state_lock:
+                fmt = self._output_format
+                quality = self._output_quality
+                self._last_rgb = rgb_batch[-1].copy()
+
+            # Notify 3D sidecar hook on the first frame of each chunk (non-blocking)
+            if off == 0 and self._chunk_3d_callbacks:
+                kf = rgb_batch[0].copy()
+                for cb3d in self._chunk_3d_callbacks:
+                    try:
+                        cb3d(global_chunk_id, kf, pose_c2w)
+                    except Exception:
+                        log.exception("3D callback error")
+
+            # Encode frames in parallel within the tiny batch (typically 1 or 4 frames)
+            futures = [self._encoder_pool.submit(_encode_rgb, rgb_batch[i], fmt, quality) for i in range(len(rgb_batch))]
+            for i, fut in enumerate(futures):
+                img_bytes, encode_ms = fut.result()
+                pkt = EncodedFramePacket(
+                    chunk_id=global_chunk_id,
+                    frame_idx_in_chunk=off + i,
+                    frame_id=global_chunk_id * self.frames_per_chunk + off + i,
+                    fmt=fmt,
+                    image_bytes=img_bytes,
+                    pose_c2w=pose_c2w,
+                    chunk_gen_ms=round(self._last_chunk_gen_ms, 2),
+                    encode_ms=round(encode_ms, 2),
+                    server_ts_ms=int(time.time() * 1000),
+                    vram_used_gb=alloc_gb,
+                )
+                self.total_frames_emitted += 1
+                for cb in self._frame_callbacks:
+                    try:
+                        cb(pkt)
+                    except Exception:
+                        log.exception("Frame callback error")
+
+    def close(self, timeout: float = 10.0) -> None:
+        self._closed.set()
+        if self._gen_thread is not None:
+            self._gen_thread.join(timeout)
+        if self._host_thread is not None:
+            self._host_thread.join(timeout)
+        self._encoder_pool.shutdown(wait=False)
+        self._running = False

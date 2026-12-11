@@ -11,7 +11,7 @@
 ## 2. Identity, Access Control & General Commands
 - **Identify the user first**: At the start of a session, identify and remember which team member you are assisting (Wenhao / Member B / Member C) and only apply that member's environment and tool permissions.
 - **Workspace venv**: Always run Python tools from `./.venv/bin/` (`./.venv/bin/python`, `./.venv/bin/pip`, `./.venv/bin/pytest`). Never install packages into system Python.
-- **Frontend checks**: Run `npm run build` in `client/` when using the WebGL/Three.js stack.
+- **Frontend checks**: Frontend stack is locked to **WebGL2 + Three.js + Vite + TypeScript** (`client/`). Run `npm run build` in `client/` when changing frontend code.
 - **Credential boundary**: Only **Wenhao** holds Google Colab, Google Drive, Hugging Face, and 5080 server credentials; only Wenhao's Agent may invoke `./.venv/bin/colab` or `scripts/colab/`. If another member needs cloud GPU runs or credentials, instruct them to contact Wenhao via WeChat.
 - **Member entries**: Keep each member's section below concise (5–10 lines); put detailed personal notes in `docs/<member>/`.
 
@@ -26,12 +26,12 @@
   - **Persistent Drive cache**: Weights, prebuilt `sm_120` wheels, and `.inductor_cache` live at `/content/drive/MyDrive/Colab/CSC4140/`; always `rsync` to `/content/` NVMe before running inference.
 
 ### Team Member: Member B (TBD — replace with name)
-- **Duties**: 60 FPS CG frontend (`client/`), async ring buffer/pacer, latency masking (Homography/RIFE), 3D foreground & GLSL shaders, live HUD.
-- **Local Env**: `TODO (OS, GPU, Node/Python path)` — detailed notes in `docs/member_b/`.
+- **Duties**: 60 FPS CG frontend (`client/`, **WebGL2 + Three.js + Vite + TypeScript**), async ring buffer/pacer, latency masking, 3D foreground & GLSL shaders, live HUD. Concrete implementation details are owned autonomously by Member B within `docs/protocol.md`.
+- **Local Env**: `TODO (OS, GPU, Node.js/npm path)` — detailed notes in `docs/member_b/`.
 - **Offline Dev**: Use `./.venv/bin/python scripts/mock_server.py` (no Colab credentials needed).
 
 ### Team Member: Member C (TBD — replace with name)
-- **Duties**: Closed-loop game mechanics & state machine, `first_frame` assets (`assets/first_frames/`), VLM/Director prompts, 1.0× demo recording, SIGGRAPH report (`docs/report/`).
+- **Duties**: Closed-loop game mechanics & state machine, `first_frame` assets (`assets/first_frames/`), VLM/Director prompts, 1.0× demo recording, SIGGRAPH report (`docs/report/`). Concrete gameplay/asset/report design is owned autonomously by Member C within `docs/protocol.md`.
 - **Local Env**: `TODO (OS, Blender/LaTeX/tools)` — detailed notes in `docs/member_c/`.
 - **Offline Dev**: Use `./.venv/bin/python scripts/mock_server.py` (no Colab credentials needed).
 

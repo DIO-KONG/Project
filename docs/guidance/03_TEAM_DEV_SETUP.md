@@ -41,12 +41,12 @@ pip install -r requirements-local.txt
 
 ---
 
-## Step 3：前端渲染栈准备（确定后补充）
+## Step 3：前端渲染栈准备（已选定：WebGL2 + Three.js + Vite + TypeScript）
 
-- **若采用 WebGL / Three.js（推荐，跨平台免驱动）**：
-  - 安装 Node.js >= 20 LTS，在 `client/` 下执行 `npm install` 与 `npm run dev`。
-- **若采用 Python ModernGL / Pygame**：
-  - 在 `./.venv` 中额外安装 `moderngl pygame-ce pyglm`。
+前端位于 `client/` 目录，统一采用 **WebGL2 + Three.js + Vite + TypeScript**（跨 Windows / macOS / Linux 浏览器零驱动即开即玩）：
+- 安装 **Node.js >= 20 LTS** 与 `npm`；
+- 进入 `client/` 后执行 `npm install`（核心依赖 `three`、`@msgpack/msgpack`、`vite`、`typescript`）与 `npm run dev` 启动 60 FPS 本地前端；
+- 浏览器直连 `ws://127.0.0.1:30000/v1/realtime_video/generate`（离线开发连 `scripts/mock_server.py`，真机联调连 Wenhao 转发的 Colab G4）。
 
 ---
 

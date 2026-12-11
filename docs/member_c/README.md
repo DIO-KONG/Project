@@ -1,6 +1,6 @@
 # Member C — 个人工作区文档（请重命名目录为你的英文名/ID）
 
-> 建议认领角色：**闭环游戏玩法、资产与技术报告**（关卡 `first_frame` 资产、动态 Prompt 导演、VLM/CLIP 裁判状态机、胜负结算/重置、1.0× 原速演示录制、SIGGRAPH 4–6 页技术报告与 `AI_Usage_Log.md` 汇总）。
+> 建议认领角色：**闭环游戏玩法、资产与技术报告**（具体玩法题材、关卡设计、VLM/Director 规则与报告组织由负责人自行合理安排，只需遵守 `docs/protocol.md` 协议契约）。
 
 ## 1. 本地环境记录（请填写后同步简要条目到根目录 `AGENTS.md`）
 - **操作系统**：`TODO (Windows / macOS / Linux)`

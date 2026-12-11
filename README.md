@@ -11,7 +11,7 @@ A closed-loop, real-time interactive generative game powered by **`robbyant/ling
   - Streaming 3D reconstruction (`LingBot-Map`) for live point-cloud minimap and obstacle proximity
   - Lightweight VLM/CLIP referee + dynamic event prompt director
   - WebSocket + MessagePack streaming server (`docs/protocol.md`)
-- **Local 60 FPS CG Frontend (`client/`)**:
+- **Local 60 FPS CG Frontend (`client/`, WebGL2 + Three.js + Vite + TypeScript)**:
   - Asynchronous producer–consumer ring buffer & frame pacer
   - Explicit $SE(3)$ rigid-body camera physics & 2D homography rotation latency masking
   - Hybrid 3D rasterized foreground + custom GLSL post-processing shaders + real-time telemetry HUD
