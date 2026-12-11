@@ -25,7 +25,7 @@ import websockets
 @dataclass
 class MockWorldState:
     width: int = 832
-    height: int = 480
+    height: int = 464
     fps: int = 16
     chunk_frames: int = 16
     output_format: str = "webp"
@@ -199,7 +199,7 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                 msg = msgspec.msgpack.decode(raw)
                 mtype = msg.get("type")
                 if mtype == "init":
-                    size = str(msg.get("size", "832x480")).split("x")
+                    size = str(msg.get("size", "832x464")).split("x")
                     if len(size) == 2:
                         state.width, state.height = int(size[0]), int(size[1])
                     state.fps = int(msg.get("fps", default_fps))

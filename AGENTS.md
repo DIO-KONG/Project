@@ -21,7 +21,7 @@
 - **SSH Key (Colab)**: `~/.ssh/colab` (pub: `~/.ssh/colab.pub`; Colab rejects `ssh-rsa`, pass `-i ~/.ssh/colab` explicitly to `colab ssh`). Tunnel script: `./scripts/tunnel_g4.sh`. Note: Colab enforces 1 concurrent SSH session per VM (HTTP 429) — launch remote servers via `colab exec` (0 SSH slots) and reserve the single SSH slot for the port-forward tunnel.
 - **Colab CLI Guardrails (Wenhao's Agent ONLY)**:
   - Check `./.venv/bin/colab usage` and `colab sessions` before allocating GPUs; always pass a named session `-s <name>` (e.g., `csc4140-g4`, `csc4140-dl`).
-  - **Cost discipline**: Use default CPU VM (`~0.08 CU/hr`) for weight downloads/file ops; request `--gpu G4` (`~10.05 CU/hr`) only for inference/3D recon/benchmarks; always run `colab stop -s <name>` when done (or use `colab run`).
+  - **Cost discipline**: Use default CPU VM (`~0.08 CU/hr`) for weight downloads/file ops; request `--gpu G4` (`12.35 CU/hr`, measured 2026-12-11) only for inference/3D recon/benchmarks; always run `colab stop -s <name>` when done (or use `colab run`).
   - **NEVER invoke interactive Colab commands**: Do NOT run `colab drivemount`, `colab auth`, bare `colab ssh` (without `-- CMD`), or unpiped `colab repl` — ask Wenhao to run them in a local terminal. Pass secrets via `--env HF_TOKEN=...`, never Colab Web Secrets.
   - **Persistent Drive cache**: Weights, prebuilt `sm_120` wheels, and `.inductor_cache` live at `/content/drive/MyDrive/Colab/CSC4140/`; always `rsync` to `/content/` NVMe before running inference.
 

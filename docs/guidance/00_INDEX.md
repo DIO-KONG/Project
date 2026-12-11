@@ -21,6 +21,7 @@
 | [`01_PROJECT_WALKTHROUGH.md`](./01_PROJECT_WALKTHROUGH.md) | `Project.pdf` 逐节深度精读、评分细则拆解、选题与架构建议 | 必读 |
 | [`02_AGENTS_MD_GUIDANCE.md`](./02_AGENTS_MD_GUIDANCE.md) | 通用 `AGENTS.md` 规范、多成员 Agent 身份隔离与 AI Harness 协作指南 | 必读 |
 | [`03_TEAM_DEV_SETUP.md`](./03_TEAM_DEV_SETUP.md) | 全员通用本地开发环境搭建、Mock Server 离线联调与 Git 协作规范 | 实操 |
+| [`04_PHASE1_DEVELOPMENT_GUIDE.md`](./04_PHASE1_DEVELOPMENT_GUIDE.md) | **Phase 1–2 开发实施指导**：基于 Phase 0 实测结论的三线并行任务书与验收标准 | 实操 |
 
 ### 协议与成员专属目录（`docs/`）
 
