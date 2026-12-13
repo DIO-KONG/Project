@@ -174,7 +174,8 @@ class WorldEngine:
         self._pending_gpu: queue.Queue = queue.Queue()
         self._encoder_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webp-enc")
         self._frame_callbacks: list[Callable[[EncodedFramePacket], None]] = []
-        self._chunk_3d_callbacks: list[Callable[[int, np.ndarray, list[list[float]]], None]] = []
+        self._chunk_3d_callbacks: list[Callable[[int, int, int, np.ndarray, list[list[float]]], None]] = []
+        self._reset_callbacks: list[Callable[[bool], None]] = []
 
         self._closed = threading.Event()
         self._warm_ready = threading.Event()
@@ -185,6 +186,9 @@ class WorldEngine:
         self._chunk_base = 0
         self._rollout_chunks = 0
         self._rollouts = 0
+        # Generation IDs prevent in-flight chunks from a previous rollout leaking after init/reset
+        self._expected_gen_id = 0
+        self._active_gen_id = 0
         self._last_chunk_t0: float | None = None
         self._last_chunk_gen_ms: float = 0.0
         self.error: BaseException | None = None
@@ -202,9 +206,18 @@ class WorldEngine:
     def register_frame_callback(self, cb: Callable[[EncodedFramePacket], None]) -> None:
         self._frame_callbacks.append(cb)
 
-    def register_3d_callback(self, cb: Callable[[int, np.ndarray, list[list[float]]], None]) -> None:
-        """Hook for Phase 3 streaming 3D reconstruction (`LingBot-Map`) on chunk keyframes."""
+    def register_3d_callback(
+        self, cb: Callable[[int, int, int, np.ndarray, list[list[float]]], None]
+    ) -> None:
+        """Hook for Phase 3 streaming 3D reconstruction (`LingBot-Map 2.0`).
+
+        Signature: `cb(global_chunk_id, rollout_chunk_id, frame_idx_in_chunk, rgb_hwc_u8, pose_c2w)`.
+        """
         self._chunk_3d_callbacks.append(cb)
+
+    def register_reset_callback(self, cb: Callable[[bool], None]) -> None:
+        """Hook invoked when the world rollout resets (`hard=True` on init/reset, `False` on prompt shift)."""
+        self._reset_callbacks.append(cb)
 
     @property
     def is_warm(self) -> bool:
@@ -285,6 +298,7 @@ class WorldEngine:
                 self._output_format = output_format.lower()
             if output_quality is not None:
                 self._output_quality = int(output_quality)
+            self._expected_gen_id += 1
         self.control.request_rollout_switch(
             prompt=prompt,
             image_bytes=first_frame_bytes,
@@ -305,6 +319,7 @@ class WorldEngine:
         """Reset rollout back to the current level's original `first_frame` and prompt."""
         with self._state_lock:
             base_prompt = self._base_prompt
+            self._expected_gen_id += 1
         self.control.request_rollout_switch(
             prompt=base_prompt,
             image_bytes=None,
@@ -330,9 +345,20 @@ class WorldEngine:
                 self._active_prompt = sw.prompt
                 if not sw.preserve_last_frame:
                     self._base_prompt = sw.prompt
+            self._active_gen_id = self._expected_gen_id
         if not sw.preserve_last_frame:
             self.control.reset_pose()
-        log.info("Applied hot rollout switch (%s) | prompt=%.64s", sw.reason, self._active_prompt)
+        for rcb in self._reset_callbacks:
+            try:
+                rcb(not sw.preserve_last_frame)
+            except Exception:
+                log.exception("Reset callback error")
+        log.info(
+            "Applied hot rollout switch (%s, gen=%d) | prompt=%.64s",
+            sw.reason,
+            self._active_gen_id,
+            self._active_prompt,
+        )
 
     def _chunk_gate(self, chunk_id: int) -> None:
         if self._closed.is_set():
@@ -377,6 +403,7 @@ class WorldEngine:
         """Non-blocking GPU/CPU sink invoked by pipeline per latent (LINGBOT_DECODE_FIRST=1)."""
         self._rollout_chunks = max(self._rollout_chunks, chunk_id + 1)
         global_chunk_id = self._chunk_base + chunk_id
+        gen_id = self._active_gen_id
 
         if self._torch is not None and hasattr(fr, "is_cuda") and fr.is_cuda:
             torch = self._torch
@@ -386,12 +413,12 @@ class WorldEngine:
                 host_buf.copy_(u8, non_blocking=True)
                 ev = torch.cuda.Event()
                 ev.record(stream)
-            self._pending_gpu.put((global_chunk_id, host_buf, ev, chunk_gen_start, frame_offset))
+            self._pending_gpu.put((gen_id, global_chunk_id, chunk_id, host_buf, ev, chunk_gen_start, frame_offset))
         else:
             # Dry / CPU tensor or numpy array [C, F, H, W] in [-1, 1]
             arr = fr.detach().cpu().numpy() if hasattr(fr, "detach") else np.asarray(fr)
             u8 = np.clip(np.round((np.transpose(arr, (1, 2, 3, 0)) + 1.0) * 127.5), 0, 255).astype(np.uint8)
-            self._pending_gpu.put((global_chunk_id, u8, None, chunk_gen_start, frame_offset))
+            self._pending_gpu.put((gen_id, global_chunk_id, chunk_id, u8, None, chunk_gen_start, frame_offset))
 
     def _host_loop(self) -> None:
         warm_target = max(6, 18 // self.cfg.chunk_size + 2)
@@ -399,7 +426,7 @@ class WorldEngine:
             item = self._pending_gpu.get()
             if item is None:
                 break
-            global_chunk_id, buf, ev, t0, off = item
+            gen_id, global_chunk_id, rollout_chunk_id, buf, ev, t0, off = item
             if ev is not None:
                 ev.synchronize()
                 rgb_batch = buf.numpy()
@@ -414,23 +441,35 @@ class WorldEngine:
                     self._warm_ready.set()
                     log.info("WorldEngine warm-up completed at chunk %d", global_chunk_id)
 
+            # Drop stale in-flight chunks belonging to a superseded rollout so neither the
+            # client nor LingBot-Map 2.0 sees a teleportation scene cut after init/reset.
+            with self._state_lock:
+                expected_gen = self._expected_gen_id
+                fmt = self._output_format
+                quality = self._output_quality
+                if gen_id >= expected_gen:
+                    self._last_rgb = rgb_batch[-1].copy()
+            if gen_id < expected_gen:
+                continue
+
             alloc_gb, peak_gb = _query_vram_gb()
             self.peak_vram_gb = max(self.peak_vram_gb, peak_gb)
             pose_c2w = self.control.get_current_pose_c2w()
 
-            with self._state_lock:
-                fmt = self._output_format
-                quality = self._output_quality
-                self._last_rgb = rgb_batch[-1].copy()
-
-            # Notify 3D sidecar hook on the first frame of each chunk (non-blocking)
-            if off == 0 and self._chunk_3d_callbacks:
-                kf = rgb_batch[0].copy()
-                for cb3d in self._chunk_3d_callbacks:
-                    try:
-                        cb3d(global_chunk_id, kf, pose_c2w)
-                    except Exception:
-                        log.exception("3D callback error")
+            # Feed 3D sidecar: burst 8 frames across chunk 0 (every 2nd frame) for fast
+            # LingBot-Map 2.0 prefix init, then 1 keyframe/chunk (~1.2 Hz) in steady state.
+            if self._chunk_3d_callbacks:
+                for i in range(len(rgb_batch)):
+                    fidx = off + i
+                    is_init_burst = (rollout_chunk_id == 0 and fidx % 2 == 0)
+                    is_steady_kf = (rollout_chunk_id >= 1 and fidx == 0)
+                    if is_init_burst or is_steady_kf:
+                        kf = rgb_batch[i].copy()
+                        for cb3d in self._chunk_3d_callbacks:
+                            try:
+                                cb3d(global_chunk_id, rollout_chunk_id, fidx, kf, pose_c2w)
+                            except Exception:
+                                log.exception("3D callback error")
 
             # Encode frames in parallel within the tiny batch (typically 1 or 4 frames)
             futures = [self._encoder_pool.submit(_encode_rgb, rgb_batch[i], fmt, quality) for i in range(len(rgb_batch))]

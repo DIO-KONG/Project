@@ -2,13 +2,13 @@
 
 目标运行环境：Google Colab G4（`NVIDIA RTX PRO 6000 Blackwell`, 96 GB VRAM, `sm_120`），亦支持本地 `--backend dry` CPU 联调。
 
-## 已实现模块（Phase 1）
+## 已实现模块（Phase 1 + Phase 3 3D 重建）
 - `control.py` — 线程安全双模相机控制器 `StreamingControl`（`camera_actions` 按键/鼠标积分 + 显式 `se3_pose` 转换至 OpenCV 帧间相对位姿、45°/s 防漂移限幅、热切换/重置触发）。
-- `world_engine.py` — 常驻 `WorldEngine`（单次加载并编译 `lingbot-world-v2-realtime`，支持 `< 2 s` 热重置与基于末帧锚点的动态 Prompt 无缝切换、异步 WebP 编码线程池、真实 VRAM 遥测与 Phase 3 3D 回调挂载点）。
-- `ws_server.py` — 完整实现 [`docs/protocol.md`](../docs/protocol.md) v0.1 的 WebSocket + MessagePack 服务端（单活跃会话隔离、Drop-oldest 背压保护）。
+- `world_engine.py` — 常驻 `WorldEngine`（单次加载并编译 `lingbot-world-v2-realtime`，`rollout_gen_id` 防跨 rollout 在途帧泄漏、`< 1 s` 热重置与基于末帧锚点的动态 Prompt 无缝切换、WebP `method=0` 异步编码、`~6.3 ms/帧`、真实 VRAM 遥测与关键帧/重置回调挂载点）。
+- `recon_3d.py` — 旁路流式 3D 重建引擎 `StreamingRecon3D`（耦合 **`LingBot-Map 2.0`**，基于 8 帧前缀自动尺度校准、置信度天然去天空、动态体素命中投票 `hits>=2`、前方安全锥碰撞距离与探索覆盖率，支持 `--recon-backend {none,dry,lingbot_map2}`）。
+- `ws_server.py` — 完整实现 [`docs/protocol.md`](../docs/protocol.md) v0.1 的双流 WebSocket + MessagePack 服务端（同步推送 `frame` 与 `map_update`、单活跃会话非阻塞替换、Drop-oldest 背压保护）。
 
-## 计划扩展模块（Phase 3）
-- `recon_3d.py` — 挂载到 `WorldEngine.register_3d_callback`，耦合 `LingBot-Map` 输出实时 3D 点云、探索率与碰撞距离（`map_update`）。
+## 计划扩展模块（Phase 3 选做）
 - `vlm_judge.py` — 轻量 VLM/CLIP 裁判与动态事件 Prompt 导演（`game_state`）。
 
 ## 运行方式

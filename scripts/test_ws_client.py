@@ -38,6 +38,9 @@ async def run_probe(
     encode_ms_samples: list[float] = []
     frame_sizes_kb: list[float] = []
     vram_samples: list[float] = []
+    map_updates = 0
+    map_recon_ms: list[float] = []
+    last_map_summary: dict | None = None
     last_frame_ts: float | None = None
     reset_sent_ts: float | None = None
     reset_latency_ms: float | None = None
@@ -68,8 +71,8 @@ async def run_probe(
         width = int(ready.get("width", 0))
         height = int(ready.get("height", 0))
         print(
-            f"[client] Connected to engine={engine_name} ({width}x{height} @ {ready.get('fps')} FPS, "
-            f"warm={ready.get('warm')})"
+            f"[client] Connected to engine={engine_name} recon={ready.get('recon_backend', 'none')} "
+            f"({width}x{height} @ {ready.get('fps')} FPS, warm={ready.get('warm')})"
         )
         if not ready.get("warm", True):
             print(
@@ -82,7 +85,22 @@ async def run_probe(
             recv_timeout = first_frame_timeout if received == 0 else 60.0
             raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
             msg = msgspec.msgpack.decode(raw)
-            if msg.get("type") != "frame":
+            mtype = msg.get("type")
+            if mtype == "map_update":
+                map_updates += 1
+                if msg.get("recon_ms"):
+                    map_recon_ms.append(float(msg["recon_ms"]))
+                last_map_summary = {
+                    "chunk_id": msg.get("chunk_id"),
+                    "points_count": len(msg.get("points_xyz") or []),
+                    "consensus_points": msg.get("consensus_points"),
+                    "explored_ratio": msg.get("explored_ratio"),
+                    "nearest_obstacle_dist": msg.get("nearest_obstacle_dist"),
+                    "collision_risk": msg.get("collision_risk"),
+                    "d_ref": msg.get("d_ref"),
+                }
+                continue
+            if mtype != "frame":
                 continue
 
             now = time.monotonic()
@@ -148,6 +166,9 @@ async def run_probe(
         "bandwidth_mbps": round(statistics.mean(frame_sizes_kb) * eff_fps * 8 / 1024.0, 2) if frame_sizes_kb else None,
         "vram_max_gb": round(max(vram_samples), 2) if vram_samples else None,
         "reset_latency_ms": round(reset_latency_ms, 2) if reset_latency_ms is not None else None,
+        "map_updates_received": map_updates,
+        "map_recon_p50_ms": round(statistics.median(map_recon_ms), 2) if map_recon_ms else None,
+        "last_map_summary": last_map_summary,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     print(json.dumps(report, indent=2))

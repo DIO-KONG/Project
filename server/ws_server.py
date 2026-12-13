@@ -22,22 +22,33 @@ from typing import Any
 import msgspec.msgpack
 import websockets
 
+from .recon_3d import MapUpdatePacket, ReconConfig, StreamingRecon3D
 from .world_engine import EncodedFramePacket, EngineConfig, WorldEngine
 
 log = logging.getLogger("server.ws_server")
 
 
 class RealtimeStreamingServer:
-    """Bridges the persistent `WorldEngine` thread to a WebSocket client with drop-oldest backpressure."""
+    """Bridges the persistent `WorldEngine` + optional `StreamingRecon3D` to a WebSocket client."""
 
-    def __init__(self, engine: WorldEngine, max_send_queue: int = 8) -> None:
+    def __init__(
+        self,
+        engine: WorldEngine,
+        recon: StreamingRecon3D | None = None,
+        max_send_queue: int = 8,
+    ) -> None:
         self.engine = engine
+        self.recon = recon
         self.max_send_queue = max_send_queue
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active_queue: asyncio.Queue[bytes] | None = None
         self._active_ws: Any = None
         self._dropped_ws_frames = 0
         self.engine.register_frame_callback(self._on_engine_frame)
+        if self.recon is not None and self.recon.cfg.backend != "none":
+            self.engine.register_3d_callback(self.recon.on_keyframe)
+            self.engine.register_reset_callback(self.recon.on_world_reset)
+            self.recon.register_map_callback(self._on_map_update)
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -63,6 +74,31 @@ class RealtimeStreamingServer:
                     "server_ts_ms": pkt.server_ts_ms,
                     "vram_used_gb": pkt.vram_used_gb,
                 },
+            }
+        )
+        loop.call_soon_threadsafe(self._enqueue_drop_oldest, q, payload)
+
+    def _on_map_update(self, pkt: MapUpdatePacket) -> None:
+        """Called from StreamingRecon3D worker thread; enqueues MessagePack `map_update`."""
+        loop = self._loop
+        q = self._active_queue
+        if loop is None or q is None or loop.is_closed():
+            return
+        payload = msgspec.msgpack.encode(
+            {
+                "type": "map_update",
+                "chunk_id": pkt.chunk_id,
+                "points_xyz": pkt.points_xyz,
+                "points_rgb": pkt.points_rgb,
+                "pose_map_c2w": pkt.pose_map_c2w,
+                "explored_ratio": pkt.explored_ratio,
+                "nearest_obstacle_dist": pkt.nearest_obstacle_dist,
+                "collision_risk": pkt.collision_risk,
+                "d_ref": pkt.d_ref,
+                "total_voxels": pkt.total_voxels,
+                "consensus_points": pkt.consensus_points,
+                "recon_ms": pkt.recon_ms,
+                "server_ts_ms": pkt.server_ts_ms,
             }
         )
         loop.call_soon_threadsafe(self._enqueue_drop_oldest, q, payload)
@@ -117,6 +153,7 @@ class RealtimeStreamingServer:
                                     if self.engine.cfg.backend == "lingbot"
                                     else "dry"
                                 ),
+                                "recon_backend": self.recon.cfg.backend if self.recon is not None else "none",
                                 "width": self.engine.width,
                                 "height": self.engine.height,
                                 "fps": self.engine.cfg.fps,
@@ -192,13 +229,28 @@ class RealtimeStreamingServer:
                 self.engine.update_dynamic_prompt(str(prompt))
 
 
-async def serve_forever(cfg: EngineConfig, host: str, port: int, metrics_out: str | None = None) -> None:
+async def serve_forever(
+    cfg: EngineConfig,
+    host: str,
+    port: int,
+    recon_cfg: ReconConfig | None = None,
+    metrics_out: str | None = None,
+) -> None:
     engine = WorldEngine(cfg)
     engine.build_and_start()
-    srv = RealtimeStreamingServer(engine)
+    recon: StreamingRecon3D | None = None
+    if recon_cfg is not None and recon_cfg.backend != "none":
+        recon = StreamingRecon3D(recon_cfg)
+        recon.start()
+    srv = RealtimeStreamingServer(engine, recon=recon)
     srv.attach_loop(asyncio.get_running_loop())
 
-    log.info("WebSocket server listening on ws://%s:%d/v1/realtime_video/generate", host, port)
+    log.info(
+        "WebSocket server listening on ws://%s:%d/v1/realtime_video/generate (recon=%s)",
+        host,
+        port,
+        recon_cfg.backend if recon_cfg else "none",
+    )
     try:
         async with websockets.serve(
             srv.handle_client,
@@ -210,13 +262,17 @@ async def serve_forever(cfg: EngineConfig, host: str, port: int, metrics_out: st
         ):
             await asyncio.Future()
     finally:
+        if recon is not None:
+            recon.close()
         engine.close()
         if metrics_out:
             summary = {
                 "backend": cfg.backend,
+                "recon_backend": recon_cfg.backend if recon_cfg else "none",
                 "width": engine.width,
                 "height": engine.height,
                 "total_frames_emitted": engine.total_frames_emitted,
+                "map_updates_emitted": recon.updates_emitted if recon else 0,
                 "peak_vram_gb": engine.peak_vram_gb,
                 "dropped_ws_frames": srv._dropped_ws_frames,
                 "timestamp_s": time.time(),
@@ -227,6 +283,9 @@ async def serve_forever(cfg: EngineConfig, host: str, port: int, metrics_out: st
 def main() -> None:
     parser = argparse.ArgumentParser(description="CSC4140 LingBot-World 2.0 WebSocket Streaming Server")
     parser.add_argument("--backend", choices=["lingbot", "dry"], default="lingbot")
+    parser.add_argument("--recon-backend", choices=["none", "dry", "lingbot_map2"], default="none")
+    parser.add_argument("--map2-repo", default="/content/lingbot-map-v2")
+    parser.add_argument("--map2-weights", default="/content/lingbot-map-v2-weights")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
     parser.add_argument("--lingbot-repo", default="/content/lingbot-world-v2-realtime")
@@ -236,7 +295,7 @@ def main() -> None:
     parser.add_argument("--default-image", default="")
     parser.add_argument("--preset", choices=["fast", "exact"], default="fast")
     parser.add_argument("--frame-num", type=int, default=2401)
-    parser.add_argument("--quality", type=int, default=88)
+    parser.add_argument("--quality", type=int, default=75)
     parser.add_argument("--dry-chunk-seconds", type=float, default=0.25)
     parser.add_argument("--metrics-out", default=None)
     args = parser.parse_args()
@@ -254,8 +313,13 @@ def main() -> None:
         output_quality=args.quality,
         dry_chunk_seconds=args.dry_chunk_seconds,
     )
+    recon_cfg = ReconConfig(
+        backend=args.recon_backend,
+        map2_repo=args.map2_repo,
+        weights_dir=args.map2_weights,
+    )
     try:
-        asyncio.run(serve_forever(cfg, args.host, args.port, metrics_out=args.metrics_out))
+        asyncio.run(serve_forever(cfg, args.host, args.port, recon_cfg=recon_cfg, metrics_out=args.metrics_out))
     except KeyboardInterrupt:
         pass
 
