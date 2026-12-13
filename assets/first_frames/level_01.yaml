@@ -1,0 +1,47 @@
+# level_01.yaml — 遗迹寻宝：异星探测器 · 第一关
+# 字段与 docs/protocol.md 的 init / composite_input / game_state 对齐
+# 详细玩法见 docs/gameplay_spec.md
+
+session_id: level_01
+size: "832x464"
+fps: 16
+num_frames: 16
+num_inference_steps: 4
+guidance_scale: 1.0
+enable_3d_map: true
+
+first_frame: assets/first_frames/level_01_ruins.png
+
+# 初始 Prompt（世界模型开局条件）
+prompt: >-
+  A first-person view of ancient floating stone ruins above glowing mist,
+  a clear passable path leading forward between weathered pillars,
+  crisp directional lighting, volumetric haze, no characters.
+
+# 3 个待发现目标（能量遗物），供 VLM/CLIP 裁判判定
+targets:
+  - id: artifact_01
+    label: glowing cyan crystal shard
+    vlm_prompt: "Is a glowing cyan crystal shard clearly visible near the center of the frame?"
+  - id: artifact_02
+    label: golden orb on a stone pedestal
+    vlm_prompt: "Is a golden glowing orb clearly visible near the center of the frame?"
+  - id: artifact_03
+    label: crimson rune gate
+    vlm_prompt: "Is a crimson glowing rune gate clearly visible near the center of the frame?"
+
+# 阶段演变 Prompt（每收集 1 个遗物触发 1 条，Director 使用）
+stage_prompts:
+  - "Dusk sandstorm rolls in, ancient runes along the pillars begin to glow faintly."
+  - "The rune gate ahead cracks open with a shaft of golden light."
+
+# 玩法参数（与 docs/gameplay_spec.md 保持一致）
+gameplay:
+  hp_max: 100
+  time_limit_s: 180
+  collision_dist_m: 1.2
+  damage_per_hit: 10
+  damage_cooldown_s: 1.0
+  artifacts_total: 3
+  radar_cooldown_s: 3.0
+  vlm_confidence_threshold: 0.7
