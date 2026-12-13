@@ -26,18 +26,20 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+unset UV_SYSTEM_PYTHON CONDA_PREFIX
 [ -d .venv ] || uv venv --python 3.12 .venv
 # shellcheck disable=SC1091
 source .venv/bin/activate
+VENV_PY="$WORKDIR/.venv/bin/python"
 
 echo "== [3/5] Install PyTorch 2.8.0 (cu128) + deps + prebuilt sm_120 wheels =="
-uv pip install -q torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install -q -r requirements.txt
-uv pip install -q --no-deps -e .
-uv pip install -q msgspec websockets pillow pyyaml
+uv pip install --python "$VENV_PY" -q torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
+uv pip install --python "$VENV_PY" -q -r requirements.txt
+uv pip install --python "$VENV_PY" -q --no-deps -e .
+uv pip install --python "$VENV_PY" -q msgspec websockets pillow pyyaml
 
-uv pip install -q "$DRIVE_BASE/wheels/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
-uv pip install -q "$DRIVE_BASE/wheels/flash_attn-2.8.3.post1-cp312-cp312-linux_x86_64.whl" || \
+uv pip install --python "$VENV_PY" -q "$DRIVE_BASE/wheels/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
+uv pip install --python "$VENV_PY" -q "$DRIVE_BASE/wheels/flash_attn-2.8.3.post1-cp312-cp312-linux_x86_64.whl" || \
   echo "WARN: flash_attn wheel skipped; falling back to SDPA (~2% slower)."
 
 echo "== [4/5] Sync weights & inductor cache from Google Drive -> local NVMe =="
@@ -49,13 +51,32 @@ rsync -ah --info=progress2 \
   "$DRIVE_BASE/weights/lingbot-world-v2-14b-causal-fast/" \
   weights/lingbot-world-v2-14b-causal-fast/
 
-if [ -d "$DRIVE_BASE/cache/inductor_cache_g4" ]; then
-  echo "Restoring cached torch.compile inductor artifacts..."
-  rsync -ah "$DRIVE_BASE/cache/inductor_cache_g4/" .inductor_cache/
+if [ -f "$DRIVE_BASE/cache/inductor_cache_g4.tar" ]; then
+  echo "Restoring cached torch.compile inductor tarball (fast single-file read)..."
+  tar -xf "$DRIVE_BASE/cache/inductor_cache_g4.tar" -C .
+elif [ -f "$DRIVE_BASE/cache/inductor_cache_g4.tar.gz" ]; then
+  echo "Restoring cached torch.compile inductor tar.gz..."
+  tar -xzf "$DRIVE_BASE/cache/inductor_cache_g4.tar.gz" -C .
+elif [ -d "$DRIVE_BASE/cache/inductor_cache_g4" ]; then
+  echo "WARN: Unpacked Drive inductor_cache_g4/ has thousands of tiny files (slow on Drive FUSE)."
+  echo "      Skipping slow FUSE rsync; after warm-up, pack a single tarball with:"
+  echo "      tar -cf $DRIVE_BASE/cache/inductor_cache_g4.tar -C $WORKDIR .inductor_cache"
+fi
+
+if [ -f "$DRIVE_BASE/cache/flashinfer_cache_g4.tar" ]; then
+  echo "Restoring cached FlashInfer JIT tarball..."
+  mkdir -p "$HOME/.cache"
+  tar -xf "$DRIVE_BASE/cache/flashinfer_cache_g4.tar" -C "$HOME/.cache"
+fi
+
+if [ -f "$DRIVE_BASE/weights/lingbot-map-v2-base-streaming/model.safetensors" ]; then
+  echo "Syncing cached LingBot-Map 2.0 weights (4.31 GB) -> /content/lingbot-map-v2-weights ..."
+  mkdir -p /content/lingbot-map-v2-weights
+  cp -u "$DRIVE_BASE/weights/lingbot-map-v2-base-streaming/"{config.json,SHA256SUMS,model.safetensors} /content/lingbot-map-v2-weights/
 fi
 
 echo "== [5/5] Sanity check GPU & kernels =="
-python - <<'PY'
+"$VENV_PY" - <<'PY'
 import torch, sageattention, torchao, diffusers
 cc = torch.cuda.get_device_capability(0)
 vram = torch.cuda.get_device_properties(0).total_memory / (1024**3)

@@ -55,7 +55,12 @@ def main() -> None:
 
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{PROJECT_DIR}:{LINGBOT_REPO}:" + env.get("PYTHONPATH", "")
+    env["PATH"] = f"{VENV_PYTHON.parent}:/usr/local/cuda/bin:" + env.get("PATH", "")
     env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(LINGBOT_REPO / ".inductor_cache"))
+
+    map2_weights = Path(os.environ.get("MAP2_WEIGHTS", "/content/lingbot-map-v2-weights"))
+    default_recon = "lingbot_map2" if (map2_weights / "model.safetensors").exists() else "none"
+    recon_backend = os.environ.get("RECON_BACKEND", default_recon)
 
     cmd = [
         str(VENV_PYTHON),
@@ -63,6 +68,10 @@ def main() -> None:
         "server.ws_server",
         "--backend",
         "lingbot",
+        "--recon-backend",
+        recon_backend,
+        "--map2-weights",
+        str(map2_weights),
         "--host",
         "127.0.0.1",
         "--port",
@@ -70,6 +79,7 @@ def main() -> None:
         "--lingbot-repo",
         str(LINGBOT_REPO),
     ]
+    print(f"[run_server] Launching ws_server with recon_backend={recon_backend}")
     log_file = open(LOG_PATH, "wb")
     proc = subprocess.Popen(
         cmd,

@@ -257,17 +257,17 @@ mkdir -p weights .inductor_cache
 rsync -ah --info=progress2 "$DRIVE_BASE/weights/lingbot-world-v2-1.3b-causal-fast/" weights/lingbot-world-v2-1.3b-causal-fast/
 rsync -ah --info=progress2 "$DRIVE_BASE/weights/lingbot-world-v2-14b-causal-fast/" weights/lingbot-world-v2-14b-causal-fast/
 
-# 5. 回填 torch.compile 缓存（首次编译完记得 rsync 回 Drive！）
-if [ -d "$DRIVE_BASE/cache/inductor_cache_g4" ]; then
-  rsync -ah "$DRIVE_BASE/cache/inductor_cache_g4/" .inductor_cache/
+# 5. 回填 torch.compile 缓存（必须用单文件 tar，切勿直接对数千小文件目录 rsync 读 Drive FUSE！）
+if [ -f "$DRIVE_BASE/cache/inductor_cache_g4.tar" ]; then
+  tar -xf "$DRIVE_BASE/cache/inductor_cache_g4.tar" -C .
 fi
 ```
 
-> **极大提速小技巧**：第一次在 G4 上跑完 `lingbot clip --frame_num 49 --bench`（编译耗时 ~2.5 分钟）后，执行一次：
+> **极大提速小技巧（单文件 Tarball 避坑）**：Google Drive FUSE 遍历数千个小文件极慢且易触发 SSH 空闲断线。第一次在 G4 上编译完成后，把 `.inductor_cache` **打包成单个 `.tar` 文件**存回 Drive（并可删掉旧的散文件目录）：
 > ```bash
-> rsync -ah /content/lingbot-world-v2-realtime/.inductor_cache/ /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4/
+> tar -cf /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4.tar -C /content/lingbot-world-v2-realtime .inductor_cache
 > ```
-> 之后每次重开 G4 会话，只要回填 `.inductor_cache`，冷启动时间就会直接从 2.5 分钟降到 **~35 秒**！
+> 之后每次重开 G4，单文件 `tar -xf` 仅需 **~1–2 秒** 即可恢复编译缓存，把冷启动从 4 分钟压回 ~35–80 秒！
 
 ---
 
@@ -283,9 +283,11 @@ fi
 
 ## 常见问题速查（Troubleshooting）
 
-1. **`colab new --gpu G4` 返回 HTTP 400 或长时间超时**：
-   - 先用 `colab usage` 确认账户有正的 CU 余额；
-   - Google 动态算力池高峰期偶发排队，可设置 `COLAB_CLI_REQUEST_TIMEOUT=300` 重试，或先切 `--gpu L4`（24 GB，开 `--t5_cpu`）临时验证。
+1. **`colab new --gpu G4` 返回 HTTP 503 / 400 或暂时无可用容量**：
+   - G4（RTX PRO 6000）属于共享动态算力池，高峰期偶发 `HTTP 503` 属正常现象；
+   - **会话保留策略（重要）**：在积分充裕时（当前 ~993 CU ≈ 80 小时 G4），**一旦抢到 G4 且处于连续开发/调试时段，不要在短休间隙反复 `stop`/`new`**（既省去重新挂载与 80s 预热，也避免再次遇 503）；**只在外出、睡觉或当天工作彻底结束时执行 `colab stop -s csc4140-g4`**；
+   - 可运行合规低频重试脚本 `./.venv/bin/python scripts/colab/acquire_g4.py`（默认每 120–150 秒礼貌重试、带上限与桌面弹窗提醒，不违反 Colab ToS）。
+   - 若长时间 503 且急需验证逻辑，本地可先跑 `server.ws_server --backend dry` 或 `scripts/mock_server.py`，或用 CPU VM（`0.08 CU/hr`）预下载 `LingBot-Map` 等权重。
 2. **`colab ssh` 报 HTTP 400 Bad/Unsupported Pubkey**：
    - 检查是否误用了 RSA 密钥；务必使用 `ed25519`（`~/.ssh/colab`）。
 3. **`colab ssh` 报 HTTP 429**：

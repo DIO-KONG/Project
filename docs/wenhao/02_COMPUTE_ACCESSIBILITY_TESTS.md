@@ -108,8 +108,8 @@ colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'cd /content/lingbot-world-v2-realtim
 # 4. 首次编译预热 + 标准速度基准测试（10 chunks: 5 预热 + 5 稳态，输出首帧延迟、s/chunk、FPS）
 colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && lingbot bench --bench_e2e'
 
-# 5. 将编译好的 .inductor_cache 回存 Google Drive（后续每次冷启动直接省 2 分钟！）
-colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'mkdir -p /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4 && rsync -ah /content/lingbot-world-v2-realtime/.inductor_cache/ /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4/'
+# 5. 将编译好的 .inductor_cache 打包为单个 tar 回存 Google Drive（避免 FUSE 小文件风暴，下次恢复仅 ~1 秒！）
+colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'mkdir -p /content/drive/MyDrive/Colab/CSC4140/cache && tar -cf /content/drive/MyDrive/Colab/CSC4140/cache/inductor_cache_g4.tar -C /content/lingbot-world-v2-realtime .inductor_cache'
 
 # 6. 连续 120 秒无头交互压测（直接验证 Rubric 30% 的 “2+ 分钟不 OOM、不崩” 硬指标）
 colab ssh -s csc4140-g4 -i ~/.ssh/colab -- 'cd /content/lingbot-world-v2-realtime && . .venv/bin/activate && SDL_VIDEODRIVER=dummy lingbot play --headless-seconds 120'
@@ -203,7 +203,8 @@ PY
 2. **验证 Colab G4 96 GB 双模型余量**：
    - 在 `csc4140-g4` 上记录 `lingbot-world-v2-realtime` 稳态峰值显存（预期 ~26.4–30 GB）；
    - 确认剩余 **>60 GB VRAM** 后，Day 4–5 即可放心在同卡加载 `LingBot-Map`（~6–10 GB）和轻量 CLIP/SigLIP 或 VLM 裁判（~4–8 GB），总显存 < 50 GB，留有近一倍安全余量！
-3. **测试全部完成后，务必清理关闭所有 Colab 会话**：
+3. **工作流与停机策略**：
+   - 若接下来还要继续推进 Phase 1/2 调试且积分充裕，**可保持 `csc4140-g4` 运行复用**（避免高峰期重抢遇到 HTTP 503）；仅在**外出、睡觉或当日收工**时执行停机止损：
    ```bash
    colab stop --all
    colab sessions

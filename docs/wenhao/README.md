@@ -9,10 +9,15 @@
 | :--- | :--- |
 | [`01_COLAB_ENVIRONMENT_SETUP.md`](./01_COLAB_ENVIRONMENT_SETUP.md) | Debian 13 + Miniconda `.venv` + Colab CLI + SSH `ed25519` 隧道 + Google Drive 权重仓 + G4/5080 环境手册 |
 | [`02_COMPUTE_ACCESSIBILITY_TESTS.md`](./02_COMPUTE_ACCESSIBILITY_TESTS.md) | Phase 0 六步计算资源部署可及性试验（Test 0 ~ Test 5） |
+| [`03_ARCHITECTURE_AND_ORAL_DEFENSE_NOTES.md`](./03_ARCHITECTURE_AND_ORAL_DEFENSE_NOTES.md) | **架构心智模型与 Oral Defense 技术答辩速查**（模型推理链路、CG 范式归类、高频 Q&A） |
+| [`04_GENERATIVE_WORLD_3D_RECON_EXPLORATION.md`](./04_GENERATIVE_WORLD_3D_RECON_EXPLORATION.md) | **生成式世界模型下的 3D 点云重建探究指南**（对比仿真/真实相机、Action-Geometry Slip、`LingBot-Map 2.0` 选型与 `server/recon_3d.py` 蓝图） |
 
 ## 关键脚本入口
 - `scripts/colab/probe_hardware.py` — 探测 Colab GPU 型号、`sm_120` 算力与显存
+- `scripts/colab/acquire_g4.py` — 低频礼貌重试申请 G4（防 503 暴击、带桌面通知与次数上限）
 - `scripts/colab/download_weights.py` — 用廉价 CPU VM 下载 ~15 GB 必需权重与预编译轮子至 Drive
 - `scripts/colab/verify_drive_weights.py` — 校验 Drive 权重与轮子完整性
-- `scripts/colab/bootstrap_g4.sh` — G4 开机环境初始化与 Drive → NVMe 权重/缓存同步
-- `scripts/tunnel_g4.sh` — 本地一键启动 Colab G4 SSH 端口转发隧道（默认 `:30000`）
+- `scripts/colab/bootstrap_g4.sh` — G4 开机环境初始化与 Drive → NVMe 权重/缓存同步（支持单文件 `inductor_cache_g4.tar` 秒级恢复）
+- `scripts/colab/run_server.py` — 通过 `colab exec` 在 G4 后台启动 `server/ws_server.py`（占 0 SSH 槽位）
+- `scripts/colab/start_tunnel.py` — 通过 `colab exec` 在 G4 启动 `cloudflared` 边缘隧道（输出高速 `wss://*.trycloudflare.com`）
+- `scripts/tunnel_g4.sh` — 本地一键启动 Colab G4 SSH 端口转发隧道（仅限管理/调试，实时推流请用 `start_tunnel.py`）

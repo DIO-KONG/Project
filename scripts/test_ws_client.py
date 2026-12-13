@@ -22,7 +22,15 @@ import msgspec.msgpack
 import websockets
 
 
-async def run_probe(url: str, target_frames: int, test_reset: bool, out_path: str | None) -> dict:
+async def run_probe(
+    url: str,
+    target_frames: int,
+    test_reset: bool,
+    out_path: str | None,
+    first_frame_timeout: float = 360.0,
+    fmt: str = "webp",
+    quality: int = 75,
+) -> dict:
     t_connect = time.monotonic()
     ttff_ms: float | None = None
     frame_intervals_ms: list[float] = []
@@ -30,13 +38,16 @@ async def run_probe(url: str, target_frames: int, test_reset: bool, out_path: st
     encode_ms_samples: list[float] = []
     frame_sizes_kb: list[float] = []
     vram_samples: list[float] = []
+    map_updates = 0
+    map_recon_ms: list[float] = []
+    last_map_summary: dict | None = None
     last_frame_ts: float | None = None
     reset_sent_ts: float | None = None
     reset_latency_ms: float | None = None
     engine_name = "unknown"
     width = height = 0
 
-    async with websockets.connect(url, max_size=2**23) as ws:
+    async with websockets.connect(url, max_size=2**23, ping_interval=30, ping_timeout=60) as ws:
         await ws.send(
             msgspec.msgpack.encode(
                 {
@@ -46,8 +57,8 @@ async def run_probe(url: str, target_frames: int, test_reset: bool, out_path: st
                     "size": "832x464",
                     "fps": 16,
                     "num_frames": 16,
-                    "realtime_output_format": "webp",
-                    "output_compression": 88,
+                    "realtime_output_format": fmt,
+                    "output_compression": quality,
                 }
             )
         )
@@ -59,14 +70,37 @@ async def run_probe(url: str, target_frames: int, test_reset: bool, out_path: st
         engine_name = str(ready.get("engine", "unknown"))
         width = int(ready.get("width", 0))
         height = int(ready.get("height", 0))
-        print(f"[client] Connected to engine={engine_name} ({width}x{height} @ {ready.get('fps')} FPS)")
+        print(
+            f"[client] Connected to engine={engine_name} recon={ready.get('recon_backend', 'none')} "
+            f"({width}x{height} @ {ready.get('fps')} FPS, warm={ready.get('warm')})"
+        )
+        if not ready.get("warm", True):
+            print(
+                f"[client] Engine is still warming/compiling; waiting up to {first_frame_timeout:.0f}s for first frame..."
+            )
 
         # Send a movement action halfway through, and optionally test hot reset
         received = 0
         while received < target_frames:
-            raw = await asyncio.wait_for(ws.recv(), timeout=120.0)
+            recv_timeout = first_frame_timeout if received == 0 else 60.0
+            raw = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
             msg = msgspec.msgpack.decode(raw)
-            if msg.get("type") != "frame":
+            mtype = msg.get("type")
+            if mtype == "map_update":
+                map_updates += 1
+                if msg.get("recon_ms"):
+                    map_recon_ms.append(float(msg["recon_ms"]))
+                last_map_summary = {
+                    "chunk_id": msg.get("chunk_id"),
+                    "points_count": len(msg.get("points_xyz") or []),
+                    "consensus_points": msg.get("consensus_points"),
+                    "explored_ratio": msg.get("explored_ratio"),
+                    "nearest_obstacle_dist": msg.get("nearest_obstacle_dist"),
+                    "collision_risk": msg.get("collision_risk"),
+                    "d_ref": msg.get("d_ref"),
+                }
+                continue
+            if mtype != "frame":
                 continue
 
             now = time.monotonic()
@@ -132,6 +166,9 @@ async def run_probe(url: str, target_frames: int, test_reset: bool, out_path: st
         "bandwidth_mbps": round(statistics.mean(frame_sizes_kb) * eff_fps * 8 / 1024.0, 2) if frame_sizes_kb else None,
         "vram_max_gb": round(max(vram_samples), 2) if vram_samples else None,
         "reset_latency_ms": round(reset_latency_ms, 2) if reset_latency_ms is not None else None,
+        "map_updates_received": map_updates,
+        "map_recon_p50_ms": round(statistics.median(map_recon_ms), 2) if map_recon_ms else None,
+        "last_map_summary": last_map_summary,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     print(json.dumps(report, indent=2))
@@ -147,9 +184,22 @@ def main() -> None:
     p.add_argument("--url", default="ws://127.0.0.1:30000/v1/realtime_video/generate")
     p.add_argument("--frames", type=int, default=64)
     p.add_argument("--test-reset", action="store_true")
+    p.add_argument("--first-frame-timeout", type=float, default=360.0)
+    p.add_argument("--format", choices=["webp", "jpeg"], default="webp")
+    p.add_argument("--quality", type=int, default=75)
     p.add_argument("--out", default=None)
     args = p.parse_args()
-    asyncio.run(run_probe(args.url, args.frames, args.test_reset, args.out))
+    asyncio.run(
+        run_probe(
+            args.url,
+            args.frames,
+            args.test_reset,
+            args.out,
+            args.first_frame_timeout,
+            args.format,
+            args.quality,
+        )
+    )
 
 
 if __name__ == "__main__":

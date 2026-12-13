@@ -1,0 +1,28 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "url": "wss://colab.diokong.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 160,
+  "ttff_ms": 1925.92,
+  "effective_fps": 18.36,
+  "frame_interval_p50_ms": 4.45,
+  "frame_interval_p95_ms": 531.29,
+  "chunk_gen_p50_ms": 791.06,
+  "encode_p50_ms": 6.24,
+  "frame_size_avg_kb": 43.02,
+  "bandwidth_mbps": 6.17,
+  "vram_max_gb": 23.06,
+  "reset_latency_ms": 349.52,
+  "map_updates_received": 3,
+  "map_recon_p50_ms": 900.98,
+  "last_map_summary": {
+    "chunk_id": 1277,
+    "points_count": 894,
+    "consensus_points": 894,
+    "explored_ratio": 0.73,
+    "nearest_obstacle_dist": 0.122,
+    "collision_risk": 1.0,
+    "d_ref": 1.0531
+  },
+  "timestamp_utc": "2026-12-13T07:15:53Z"
+}
