@@ -1,20 +1,22 @@
 # CSC4140 Final Project — Real-Time Interactive Generative Game with LingBot-World 2.0 (1.3B)
 
-A closed-loop, real-time interactive generative game powered by **`robbyant/lingbot-world-v2-1.3b-causal-fast`**, combining a **16+ FPS cloud neural world engine** (Pathway A+B hybrid) with **60 FPS client-side Computer Graphics rendering**, explicit $SE(3)$ camera kinematics, latency masking, hybrid 3D foreground/GLSL shaders, and streaming 3D point-cloud reconstruction (`LingBot-Map`) for collision-aware navigation.
+A closed-loop, real-time interactive generative game powered by **`robbyant/lingbot-world-v2-1.3b-causal-fast`**, combining a **18–20 FPS cloud neural world engine** (`832×464`, Pathway A+B hybrid) and **streaming 3D point-cloud reconstruction (`LingBot-Map 2.0`)** with a **60 FPS local WebGL2/Three.js hybrid CG frontend** decoupled via [`docs/protocol.md`](docs/protocol.md) (v0.2).
+
+> **Design Philosophy**: Project docs specify high-level architectural direction, measured physical boundaries, and wire contracts ([`docs/guidance/05_ARCHITECTURE_DECISION_RECORD.md`](docs/guidance/05_ARCHITECTURE_DECISION_RECORD.md)) without prescribing concrete gameplay rules or specific frontend CG algorithm implementations—those remain open for each module owner to decide.
 
 ---
 
 ## Architecture Overview
 
 - **Cloud Inference & 3D Perception (`server/`, Google Colab G4 — RTX PRO 6000 96 GB)**:
-  - `kaarelkaarelson/lingbot-world-v2-realtime` (`sm_120`, FP8 DiT + SageAttention 2.2 + FP16 Chunked VAE)
-  - Streaming 3D reconstruction (`LingBot-Map`) for live point-cloud minimap and obstacle proximity
-  - Lightweight VLM/CLIP referee + dynamic event prompt director
-  - WebSocket + MessagePack streaming server (`docs/protocol.md`)
+  - `kaarelkaarelson/lingbot-world-v2-realtime` (`sm_120`, FP8 DiT + SageAttention 2.2 + FP16 Chunked VAE, measured `18.36–20.29 FPS` at `832×464`)
+  - Co-located streaming 3D reconstruction (`LingBot-Map 2.0`, `~97 ms/frame`) serving as the system's sole explicit 3D world coordinate frame (voxel-voted point cloud, `pose_map_c2w`, soft collision risk, exploration coverage)
+  - Optional lightweight VLM/CLIP referee + dynamic event prompt director
+  - WebSocket + MessagePack streaming server exposed via **Cloudflare Named Tunnel** (`wss://colab.diokong.com/v1/realtime_video/generate`)
 - **Local 60 FPS CG Frontend (`client/`, WebGL2 + Three.js + Vite + TypeScript)**:
-  - Asynchronous producer–consumer ring buffer & frame pacer
-  - Explicit $SE(3)$ rigid-body camera physics & 2D homography rotation latency masking
-  - Hybrid 3D rasterized foreground + custom GLSL post-processing shaders + real-time telemetry HUD
+  - Asynchronous producer–consumer ring buffer & frame pacer (native `16–20 FPS` neural texture on a 2-triangle full-screen quad, never blocking the 60 Hz render loop)
+  - Camera-space 3D rasterized foreground & custom GLSL shaders (reference directions: first-person cockpit/diegetic rig, global frame light/color coupling, 2D homography latency masking, lightweight GLSL spatial upscaling such as AMD CAS — exact algorithms chosen by Member B)
+  - Dedicated 3D point-cloud viewport consuming `LingBot-Map 2.0` + mandatory real-time telemetry HUD
 
 ---
 
@@ -33,7 +35,7 @@ pip install -r requirements-local.txt
 ```bash
 ./.venv/bin/python scripts/mock_server.py --port 30000 --fps 16
 ```
-Connect any client to `ws://127.0.0.1:30000/v1/realtime_video/generate` following [`docs/protocol.md`](docs/protocol.md).
+Connect any client to `ws://127.0.0.1:30000/v1/realtime_video/generate` (offline Mock) or `wss://colab.diokong.com/v1/realtime_video/generate` (live Colab G4 when active) following [`docs/protocol.md`](docs/protocol.md) (v0.2).
 
 ### 3. Cloud GPU Deployment (Wenhao Only)
 See [`docs/wenhao/01_COLAB_ENVIRONMENT_SETUP.md`](docs/wenhao/01_COLAB_ENVIRONMENT_SETUP.md) and [`docs/wenhao/02_COMPUTE_ACCESSIBILITY_TESTS.md`](docs/wenhao/02_COMPUTE_ACCESSIBILITY_TESTS.md).
@@ -53,7 +55,7 @@ See [`docs/wenhao/01_COLAB_ENVIRONMENT_SETUP.md`](docs/wenhao/01_COLAB_ENVIRONME
 | `server/` | Cloud world-model inference, 3D reconstruction, and VLM judge backend |
 | `client/` | 60 FPS CG frontend, $SE(3)$ camera kinematics, GLSL shaders, and HUD |
 | `scripts/` | Local `mock_server.py`, SSH tunnel helper, and Colab automation scripts |
-| `assets/first_frames/` | Custom `832×480` level seed images and initial prompt definitions |
+| `assets/first_frames/` | Custom `832×464` level seed images (Unity/UE/Blender/AIGC) and initial prompt definitions |
 | `benchmarks/` | Raw measured latency, FPS, VRAM, and ablation logs |
 | `tests/` | Unit & protocol smoke tests (`./.venv/bin/pytest`) |
 

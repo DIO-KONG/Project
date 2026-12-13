@@ -7,9 +7,9 @@
 ## 一、为什么 `wss://...` 不能直接在 Chrome 地址栏打开？
 
 - 浏览器地址栏只接受文档导航协议（`http://`、`https://`），直接输入 `wss://...` 会立刻报 `ERR_UNKNOWN_URL_SCHEME`。
-- `wss://annual-bedford-losses-bless.trycloudflare.com/v1/realtime_video/generate` 是 **WebSocket over TLS 协议端点**，正确连接方式是由前端网页（Member B 的 Vite + Three.js 应用）通过 JavaScript 建立连接：
+- `wss://colab.diokong.com/v1/realtime_video/generate`（或 Quick Tunnel `wss://<id>.trycloudflare.com/v1/realtime_video/generate`）是 **WebSocket over TLS 协议端点**，正确连接方式是由前端网页（Member B 的 Vite + Three.js 应用）通过 JavaScript 建立连接：
   ```ts
-  const ws = new WebSocket("wss://<id>.trycloudflare.com/v1/realtime_video/generate");
+  const ws = new WebSocket("wss://colab.diokong.com/v1/realtime_video/generate");
   ws.binaryType = "arraybuffer"; // 接收 MessagePack 二进制帧
   ```
 - 后端当前只挂载了纯 WebSocket 服务（`websockets.serve`），所以直接用 `https://...` 访问根路径也不会返回网页，这是完全正常的。
@@ -76,5 +76,7 @@
    - A：实测 LingBot-World 2.0 1.3B 稳态推理需 ~38.5 GiB GPU 显存（PyTorch 活跃 ~15–17 GB + T5/VAE/Inductor CUDA Graph），且 FP8 + SageAttention 2.2 依赖 Blackwell `sm_120` 硬件加速；采用「云端 G4（RTX PRO 6000 96 GB）推理 + Cloudflare Edge 推流（实测 `20.29 FPS / 6.77 Mbps`）+ 本地 60 FPS WebGL2 渲染」的云边混合架构，既保证实时性又让任意轻薄本浏览器都能流畅游玩。
 2. **Q：你们为什么不用 `colab ssh` 直接端口转发，而是引入了 `cloudflared`？**
    - A：我们实测对比过两种链路：`colab ssh -L` 底层经过 Google Jupyter WebSocket 中继代理，吞吐上限仅 **`0.14–0.38 Mbps`（~1.2 FPS）**；改用 `cloudflared` 边缘隧道后实测吞吐提升 **17.8×** 达到 **`6.77 Mbps`（`20.29 FPS` 满速推流）**，且热重置延迟仅 **`639.8 ms`**。
-3. **Q：16 FPS 的模型输出怎么做到 60 FPS 的丝滑画面？**
-   - A：渲染解耦（Render-Inference Decoupling）：前端独立运行 60 FPS `requestAnimationFrame` 主循环，网络线程异步把 WebP 帧解码为 `ImageBitmap` 写入 Ring Buffer；在两帧 AI 背景之间，前景 3D 物体、粒子、UI 与 GLSL Homography 视角重投影均以原生 **60 FPS** 实时更新。
+3. **Q：16–20 FPS 的模型输出怎么做到 60 FPS 的流畅体验？为什么不用 RIFE 4× 插帧或 NVIDIA DLSS？**
+   - A：核心是**渲染-推理解耦（Render-Inference Decoupling）**，而非强行把 16 FPS 背景插成假 60 FPS：神经背景按原生 `16–20 FPS` 异步刷新在 2 三角形全屏 Quad 上，前端 60 Hz 主循环独立驱动前景 3D 模型、HUD、3D 点云视口与轻量 Homography 视点补偿。不选 RIFE 是因为 4× 跨度下会强制增加缓冲延迟并产生果冻伪影且无法跑在跨平台浏览器；不选 NVIDIA DLSS 是因为其强依赖原生 DX12/Vulkan 引擎的逐像素 3D Motion Vectors、Depth Buffer 及 RTX 40/50 硬件，与纯 2D RGB 世界模型和 WebGL2 浏览器完全不兼容。若需改善 `832×464` 观感，可在本地 WebGL2 Fragment Shader 中采用零额外带宽、核显 `< 0.5 ms` 的纯空间清晰化算法（如 5-tap AMD FidelityFX CAS）。
+4. **Q：这看起来只是给 AI 视频加 2D 滤镜（图像处理），真正的 Computer Graphics 在哪里？为什么不在神经世界地面里放 3D 敌人？**
+   - A：2D 后处理（暗角/色差等）确实偏图像处理，因此并非我们的 CG 主力；我们的正统 CG 核心在于四块：**① 相机空间 3D 光栅化前景**（真实 3D Mesh、MVP 变换、自定义光照 Shader 及可选的帧全局光色耦合）；**② 图像基渲染（IBR）与相机几何**（$SE(3)$ 运动学、针孔内参 $K$、$H = K \Delta R K^{-1}$ 视角重投影）；**③ 流式 3D 几何重建与点云渲染**（`LingBot-Map 2.0` 体素融合与独立 3D 视口渲染）；**④ 实时异步渲染系统架构**。之所以刻意不在神经背景地面摆放世界系 3D 物体，是因为我们实测出 `LingBot-World 2.0` 缺乏逐帧 Z-buffer 且存在 **`12.6%` Action-Geometry Slip**，强行耦合世界系必然导致滑步与遮挡穿帮——将传统 3D 限定在相机空间前景 + `LingBot-Map 2.0` 独立 3D 视口，是严谨的工程取舍。

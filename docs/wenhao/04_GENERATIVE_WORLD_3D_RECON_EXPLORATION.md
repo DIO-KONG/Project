@@ -84,12 +84,16 @@ with model.create_stream() as stream:
 ## 五、针对生成式世界的 `server/recon_3d.py` 工程设计蓝图
 
 ```text
-WorldEngine._host_loop (16 FPS RGB uint8 on CPU)
+WorldEngine._host_loop (16-20 FPS RGB uint8 on CPU)
    │
-   ├──[Chunk 0 首秒加速初始化]：均匀抽取 8 帧 (idx = 0,2,4,6,8,10,12,14)
-   │     → 1 秒内立刻喂满 LingBot-Map 2.0 的 8-frame scale prefix，马上出第一张 3D 地图！
+   ├──[初始化阶段加固方向 — 解决开局静止/纯旋转零基线退化]：
+   │     当前初版按 chunk 0 偶数帧机械抽 8 帧；下一迭代升级为：
+   │     ① 开局 1 秒自动进场微运镜 (Intro Dolly-In) 保证初始平移视差；
+   │     ② 运动门控关键帧准入 (平移增量 + 像素帧差过阈值才入队，静止/纯转头跳过)；
+   │     ③ 前缀 8 帧联合高置信度中位数标定 d_ref（可选消费 Unity/UE 首帧真值深度
+   │        first_depth_m 计算绝对米制尺度 s_metric = median(D_gt0 / D_map0)）。
    │
-   └──[Chunk >= 1 稳态旁路]：每个 chunk 抽 1~2 帧关键帧 → 丢旧队列 Queue(maxsize=1)
+   └──[稳态旁路]：运动门控抽关键帧 (~1 Hz) → 丢旧队列 Queue(maxsize=12)
          │
          ▼ (独立线程 recon-3d-worker，绝不阻塞 GPU 生成主循环)
    LingBot-Map 2.0 `stream.online(rgb_u8)` (独立 CUDA Stream / low-priority)
@@ -102,8 +106,9 @@ WorldEngine._host_loop (16 FPS RGB uint8 on CPU)
          ├─ 4. 前方安全锥碰撞查询 → nearest_obstacle_dist, collision_risk
          └─ 5. 探索覆盖率统计 → explored_ratio, active_voxels
          ▼
-   WebSocket `map_update`（每 0.5~1.0 s 推一次，下采样至 <= 3000 点，< 40 KB/s）
-         → 前端 Three.js 实时渲染 3D 雷达小地图 + 碰撞警报！
+   WebSocket `map_update`（v0.2 字段：points_xyz, points_rgb, pose_map_c2w,
+         nearest_obstacle_dist, collision_risk, explored_ratio, d_ref 等）
+         → 前端独立 3D 雷达视口渲染 + 多帧平滑软碰撞预警（不做硬锁死卡墙）！
 ```
 
 ### 与当前代码库的 0 侵入对接点

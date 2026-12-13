@@ -46,7 +46,9 @@ pip install -r requirements-local.txt
 前端位于 `client/` 目录，统一采用 **WebGL2 + Three.js + Vite + TypeScript**（跨 Windows / macOS / Linux 浏览器零驱动即开即玩）：
 - 安装 **Node.js >= 20 LTS** 与 `npm`；
 - 进入 `client/` 后执行 `npm install`（核心依赖 `three`、`@msgpack/msgpack`、`vite`、`typescript`）与 `npm run dev` 启动 60 FPS 本地前端；
-- 浏览器直连 `ws://127.0.0.1:30000/v1/realtime_video/generate`（离线开发连 `scripts/mock_server.py`，真机联调连 Wenhao 转发的 Colab G4）。
+- 浏览器连接地址（遵循 [`../protocol.md`](../protocol.md) v0.2）：
+  - **离线开发（0 CU）**：`ws://127.0.0.1:30000/v1/realtime_video/generate`（连 `scripts/mock_server.py`）；
+  - **云端真机联调**：`wss://colab.diokong.com/v1/realtime_video/generate`（由 Wenhao 启动 Colab G4 + Cloudflare Named Tunnel）。
 
 ---
 
@@ -67,4 +69,4 @@ pip install -r requirements-local.txt
 
 ## Step 5：需要真实模型联调时
 
-当你需要用真实 `LingBot-World 2.0 (1.3B)` 验证自定义 `first_frame`、动态 Prompt 效果或 3D 重建画面时，直接通过微信联系 Wenhao 开启云端 G4 会话及转发地址，切勿尝试在无凭据情况下运行 `scripts/colab/` 中的脚本。
+当你需要用真实 `LingBot-World 2.0 (1.3B)` 验证自定义 `first_frame`、动态 Prompt 效果或 3D 重建画面时，直接通过微信联系 Wenhao 开启云端 G4 会话及 Cloudflare 隧道（`wss://colab.diokong.com/v1/realtime_video/generate`），切勿尝试在无凭据情况下运行 `scripts/colab/` 中的脚本。

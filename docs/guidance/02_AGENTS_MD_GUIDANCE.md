@@ -41,13 +41,13 @@ CSC4140/Project/
 │   ├── member_c/                   # Member C 专属（请改名为个人名称）
 │   └── report/                     # SIGGRAPH 风格 4–6 页报告工作区
 ├── scripts/
-│   ├── mock_server.py              # 本地离线 Mock 推流器（0 算力消耗）
-│   ├── tunnel_g4.sh                # Wenhao 用：Colab G4 SSH 端口转发
-│   └── colab/                      # Wenhao 用：Colab 探测、权重下载与 G4 启动脚本
+│   ├── mock_server.py              # 本地离线 Mock 推流器（0 算力消耗，对齐 protocol v0.2）
+│   ├── tunnel_g4.sh                # Wenhao 用：Colab G4 SSH 调试隧道（实时推流请用 colab/start_tunnel.py）
+│   └── colab/                      # Wenhao 用：Colab 探测、权重下载、G4 启动与 Cloudflare 隧道脚本
 ├── server/                         # 云端推理、3D 重建与 VLM 裁判后端
 ├── client/                         # 本地 60 FPS CG 前端、Shader 与 HUD
 ├── assets/
-│   └── first_frames/               # 关卡种子图 (832×480) 与 Prompt 配置
+│   └── first_frames/               # 关卡种子图 (832×464) 与 Prompt 配置
 └── benchmarks/                     # 真实 Profiling 日志与消融统计
 ```
 
@@ -69,3 +69,4 @@ CSC4140/Project/
 1. **先契约、后实现、再单测**：派发跨模块开发任务前，先让 Agent 对齐 `docs/protocol.md` 与验收测试，减少前后端字段不匹配导致的返工。
 2. **分支与提交纪律**：建议按模块开分支（如 `feat/client-hud`、`feat/server-ws`、`feat/gameplay-vlm`），避免多人同时修改 `docs/protocol.md` 或 `AGENTS.md` 产生冲突。
 3. **持续更新 `AI_Usage_Log.md`**：遵循 `| 日期 | 成员 | 模块 | 使用工具/模型 | 用途或关键 Prompt | 人工审查与手动修复的 Bug |` 格式随手记录，避免截止前临时补写。
+4. **只定方向与契约，积极与用户沟通**：文档中的前端 CG 架构与玩法方案仅代表高层方向参考，不对具体游戏设计或 CG 算法选型做硬性规定；任何 Agent 在敲定具体实现细节前，必须先与对应人类成员主动沟通确认。

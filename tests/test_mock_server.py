@@ -1,4 +1,4 @@
-"""Unit tests for scripts/mock_server.py protocol helpers (docs/protocol.md v0.1)."""
+"""Unit tests for scripts/mock_server.py protocol helpers (docs/protocol.md v0.2)."""
 from __future__ import annotations
 
 import importlib.util
@@ -38,7 +38,12 @@ def test_render_and_map_payloads() -> None:
 
     map_msg = ms.build_mock_map_update(st, chunk_id=0)
     assert map_msg["type"] == "map_update"
-    pts = np.frombuffer(map_msg["points_xyz_f32"], dtype=np.float32).reshape(-1, 3)
-    rgb = np.frombuffer(map_msg["points_rgb_u8"], dtype=np.uint8).reshape(-1, 3)
+    pts = np.asarray(map_msg["points_xyz"], dtype=np.float32)
+    rgb = np.asarray(map_msg["points_rgb"], dtype=np.uint8)
+    pose_map = np.asarray(map_msg["pose_map_c2w"], dtype=np.float32)
     assert pts.shape == (512, 3)
     assert rgb.shape == (512, 3)
+    assert pose_map.shape == (4, 4)
+    assert 0.0 <= map_msg["collision_risk"] <= 1.0
+    assert 0.0 <= map_msg["explored_ratio"] <= 1.0
+    assert map_msg["consensus_points"] == 512
