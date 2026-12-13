@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>client</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Three.js 的 3D 画面会挂载到这里 -->
+      <canvas id="webgl-canvas"></canvas>
+    
+      <!-- 右上角的性能监控 HUD -->
+      <div id="hud" style="position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.5); color: #00ff00; padding: 10px; font-family: monospace; pointer-events: none;">
+        <div>FPS: <span id="hud-fps">0</span></div>
+        <div>Status: <span id="hud-status">Disconnected</span></div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
