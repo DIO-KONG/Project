@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from http import HTTPStatus
 import io
 import json
 import logging
@@ -23,9 +24,11 @@ from typing import Any
 import msgspec.msgpack
 import numpy as np
 import websockets
+from websockets.datastructures import Headers
+from websockets.http11 import Response
 
 from .recon_3d import MapUpdatePacket, ReconConfig, StreamingRecon3D
-from .world_engine import EncodedFramePacket, EngineConfig, WorldEngine
+from .world_engine import EncodedFramePacket, EngineConfig, WorldEngine, _query_vram_gb
 
 log = logging.getLogger("server.ws_server")
 
@@ -73,6 +76,7 @@ class RealtimeStreamingServer:
         self._active_send_wake: asyncio.Event | None = None
         self._active_ws: Any = None
         self._dropped_ws_frames = 0
+        self._started_at = time.monotonic()
         self.engine.register_frame_callback(self._on_engine_frame)
         if self.recon is not None and self.recon.cfg.backend != "none":
             self.engine.register_3d_callback(self.recon.on_keyframe)
@@ -81,6 +85,59 @@ class RealtimeStreamingServer:
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
+
+    def health_payload(self) -> dict[str, Any]:
+        """Return lightweight JSON status for `/health` and `/healthz` HTTP probes."""
+        alloc_gb, peak_gb = _query_vram_gb()
+        err = self.engine.error
+        return {
+            "status": "ok" if err is None else "error",
+            "error": str(err) if err is not None else None,
+            "engine": "lingbot-world-v2-realtime" if self.engine.cfg.backend == "lingbot" else "dry",
+            "recon_backend": self.recon.cfg.backend if self.recon is not None else "none",
+            "width": self.engine.width,
+            "height": self.engine.height,
+            "fps": self.engine.cfg.fps,
+            "warm": self.engine.is_warm,
+            "recon_warm": self.recon.is_warm if self.recon is not None else True,
+            "active_client": self._active_ws is not None,
+            "vram_used_gb": alloc_gb,
+            "peak_vram_gb": round(max(self.engine.peak_vram_gb, peak_gb), 2),
+            "total_frames_emitted": self.engine.total_frames_emitted,
+            "map_updates_emitted": self.recon.updates_emitted if self.recon is not None else 0,
+            "dropped_ws_frames": self._dropped_ws_frames,
+            "uptime_s": round(time.monotonic() - self._started_at, 2),
+            "flags": {
+                "enable_intro_sweep": self.engine.cfg.enable_intro_sweep,
+                "use_raw_first_frame": self.engine.cfg.use_raw_first_frame,
+                "pause_when_idle": self.engine.cfg.pause_when_idle,
+                "enable_metric_depth_anchor": (
+                    self.recon.cfg.enable_metric_depth_anchor if self.recon is not None else False
+                ),
+                "output_quality": self.engine.cfg.output_quality,
+            },
+            "server_ts_ms": int(time.time() * 1000),
+        }
+
+    def process_request(self, connection: Any, request: Any) -> Response | None:
+        """Serve HTTP `GET /health` and `/healthz` on the same port without blocking WS upgrades."""
+        del connection
+        raw_path = getattr(request, "path", "") or ""
+        path = raw_path.split("?", 1)[0].rstrip("/") or "/"
+        if path not in ("/health", "/healthz"):
+            return None
+        body = (json.dumps(self.health_payload()) + "\n").encode("utf-8")
+        status = HTTPStatus.OK if self.engine.error is None else HTTPStatus.SERVICE_UNAVAILABLE
+        headers = Headers(
+            [
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"),
+                ("Access-Control-Allow-Origin", "*"),
+            ]
+        )
+        resp_body = b"" if getattr(request, "method", "GET") == "HEAD" else body
+        return Response(int(status), status.phrase, headers, resp_body)
 
     def _on_engine_frame(self, pkt: EncodedFramePacket) -> None:
         """Called from WorldEngine's host thread; enqueues MessagePack bytes without blocking GPU."""
@@ -351,7 +408,9 @@ async def serve_forever(
     srv.attach_loop(asyncio.get_running_loop())
 
     log.info(
-        "WebSocket server listening on ws://%s:%d/v1/realtime_video/generate (recon=%s)",
+        "WebSocket server listening on ws://%s:%d/v1/realtime_video/generate (health: http://%s:%d/health, recon=%s)",
+        host,
+        port,
         host,
         port,
         recon_cfg.backend if recon_cfg else "none",
@@ -361,6 +420,7 @@ async def serve_forever(
             srv.handle_client,
             host,
             port,
+            process_request=srv.process_request,
             max_size=2**23,
             ping_interval=30,
             ping_timeout=60,
@@ -399,7 +459,7 @@ def main() -> None:
     parser.add_argument("--action-path", default="")
     parser.add_argument("--default-image", default="")
     parser.add_argument("--preset", choices=["fast", "exact"], default="fast")
-    parser.add_argument("--frame-num", type=int, default=2401)
+    parser.add_argument("--frame-num", type=int, default=1201)
     parser.add_argument("--quality", type=int, default=88)
     parser.add_argument("--dry-chunk-seconds", type=float, default=0.25)
     parser.add_argument("--disable-intro-sweep", action="store_true")

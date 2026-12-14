@@ -623,10 +623,15 @@ class StreamingRecon3D:
         self._active_first_depth_m: np.ndarray | None = None
         self._last_emit_ts = 0.0
         self._reset_flag = threading.Event()
+        self._warm_ready = threading.Event()
         self.updates_emitted = 0
         self.skipped_static_frames = 0
         self.query_only_frames = 0
         self.error: BaseException | None = None
+
+    @property
+    def is_warm(self) -> bool:
+        return self._warm_ready.is_set()
 
     def register_map_callback(self, cb: Callable[[MapUpdatePacket], None]) -> None:
         self._callbacks.append(cb)
@@ -642,6 +647,7 @@ class StreamingRecon3D:
         if self.cfg.backend == "lingbot_map2":
             self._load_map2()
         else:
+            self._warm_ready.set()
             log.info("StreamingRecon3D started in DRY mode")
         self._worker = threading.Thread(target=self._loop, name="recon-3d-worker", daemon=True)
         self._worker.start()
@@ -727,8 +733,32 @@ class StreamingRecon3D:
                 self._torch.cuda.empty_cache()
         log.info("StreamingRecon3D stream & voxel map reset cleanly")
 
+    def _warmup_map2(self) -> None:
+        """Pre-compile FlashInfer kernels once at startup so the first player session does not stall."""
+        if self._stream is None or self._model is None:
+            self._warm_ready.set()
+            return
+        t0 = time.monotonic()
+        try:
+            n_warmup = int(getattr(self._model.config, "scale_frames", 8) or 8)
+            h = int(getattr(self._model, "height", 288) or 288)
+            w = int(getattr(self._model, "width", 512) or 512)
+            dummy = np.zeros((h, w, 3), dtype=np.uint8)
+            for _ in range(n_warmup):
+                self._stream.online(dummy, persistent=True)
+            if self._torch is not None and self._torch.cuda.is_available():
+                self._torch.cuda.synchronize()
+            self._reset_stream_state()
+            log.info("LingBot-Map 2.0 FlashInfer warm-up completed in %.2fs", time.monotonic() - t0)
+        except Exception:
+            log.exception("LingBot-Map 2.0 warm-up failed; continuing lazily")
+        finally:
+            self._warm_ready.set()
+
     def _loop(self) -> None:
         try:
+            if self.cfg.backend == "lingbot_map2" and self._stream is not None and not self._warm_ready.is_set():
+                self._warmup_map2()
             while not self._closed.is_set():
                 if self._reset_flag.is_set():
                     self._reset_flag.clear()

@@ -1,9 +1,9 @@
 # 前后端通信协议契约（WebSocket + MessagePack）
 
 > **状态**：**v0.2（2026-12-14 对齐加固版 `server/ws_server.py` 冻结版）**  
-> **传输层**：WebSocket 二进制帧
-> - **本地 Mock / 离线开发**：`ws://127.0.0.1:30000/v1/realtime_video/generate`（运行 `./.venv/bin/python scripts/mock_server.py`）
-> - **云端真机联调（Colab G4 + Cloudflare Named Tunnel）**：`wss://colab.diokong.com/v1/realtime_video/generate`（由 Wenhao 启动 `scripts/colab/run_server.py` 与 `scripts/colab/start_tunnel.py`）
+> **传输层**：WebSocket 二进制帧（同端口提供 HTTP `GET /health` / `/healthz` JSON 探活接口）
+> - **本地 Mock / 离线开发**：`ws://127.0.0.1:30000/v1/realtime_video/generate`（运行 `./.venv/bin/python scripts/mock_server.py`，或使用 `--replay <recording.msgpack>` 回放真实录包）
+> - **云端真机联调（Colab G4 + Cloudflare Named Tunnel）**：`wss://colab.diokong.com/v1/realtime_video/generate`（由 Wenhao 启动 `scripts/colab/run_server.py` 与 `scripts/colab/start_tunnel.py`，探活地址 `https://colab.diokong.com/health`）
 >
 > **序列化**：MessagePack（Python 侧 `msgspec.msgpack`；前端 TS/JS 侧 `@msgpack/msgpack`）  
 > **设计边界**：本文件是前后端之间**唯一的强契约接口**；具体游戏题材、玩法数值、前景 3D 形式与前端 CG 算法选型均不由本协议写死，由对应负责人与团队协商自主决定。任何扩展字段须保持向后兼容。
@@ -109,8 +109,9 @@
 ```json
 {
   "type": "ready",
-  "engine": "lingbot-world-v2-realtime | dry | mock",
-  "recon_backend": "lingbot_map2 | dry | mock | none",
+  "engine": "lingbot-world-v2-realtime | dry | mock | replay",
+  "recon_backend": "lingbot_map2 | dry | mock | recorded | none",
+  "source_engine": "lingbot-world-v2-realtime",
   "width": 832,
   "height": 464,
   "fps": 16,
@@ -119,6 +120,7 @@
   "server_ts_ms": 1733900000500
 }
 ```
+- `source_engine`：仅在 `mock_server.py --replay` 离线真机回放模式下可选返回，用于标识原录包引擎来源。
 
 ### 2.1b 请求校验错误（`error`）
 

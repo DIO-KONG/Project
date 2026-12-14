@@ -65,7 +65,7 @@ class EngineConfig:
     )
     preset: str = "fast"
     chunk_size: int = 4
-    frame_num: int = 2401  # 150 chunks = 2.5 minutes uninterrupted rollout per level
+    frame_num: int = 1201  # 75 s uninterrupted rollout per level (halves zero-padding tensor size vs 2401)
     seed: int = 42
     shift: float = 5.0
     max_area: int = 480 * 832
@@ -145,6 +145,88 @@ def validate_first_frame_bytes(
         raise ValueError(f"Invalid first_frame image bytes: {exc}") from exc
     validate_first_frame_16_9(w, h, max_area=max_area, expected_size=expected_size)
     return w, h
+
+
+def install_causal_zero_tail_vae_fastpath(
+    pipe: Any,
+    *,
+    prefix_iters: int = 20,
+    mean_tol: float = 1e-3,
+    max_tol: float = 5e-2,
+    cat_fn: Any = None,
+) -> bool:
+    """Wrap `pipe.vae.encode` with an exact causal fixed-point fast-path for I2V zero-padded tails.
+
+    Upstream `lingbot_world.py` builds `[img, zeros(F - 1)]` (shape `[3, F, H, W]`) and runs
+    `Wan2_1_VAE.encode` chunk-by-chunk (`1 + (F - 1) // 4` iterations). Because `Encoder3d` is
+    strictly causal (`CACHE_T = 2`), once the zero-padded temporal tail reaches steady state
+    (~20 iterations, where `mean_diff ~ 2e-4` and `max_diff` hits the `bf16` 1-ULP floor
+    `~3.1e-2`), subsequent latent slices are identical. We encode only `1 + 4 * prefix_iters`
+    frames (`81`), verify convergence (`mean_diff <= mean_tol` and `max_diff <= max_tol`), and
+    tile the tail latent; otherwise we transparently fall back to full `orig_encode`.
+    """
+    vae = getattr(pipe, "vae", None)
+    orig_encode = getattr(vae, "encode", None) if vae is not None else None
+    if vae is None or not callable(orig_encode) or getattr(vae, "_causal_zero_tail_wrapped", False):
+        return False
+
+    prefix_t = 1 + 4 * int(prefix_iters)
+
+    def _fast_encode(videos: list[Any]) -> list[Any]:
+        concat = cat_fn
+        if concat is None:
+            import torch
+
+            concat = torch.cat
+        results: list[Any] = []
+        for u in videos:
+            shape = getattr(u, "shape", ())
+            if (
+                getattr(u, "ndim", 0) == 4
+                and len(shape) == 4
+                and shape[1] > prefix_t
+                and (shape[1] - 1) % 4 == 0
+                and not bool(u[:, 1:].any().item())
+            ):
+                t0 = time.perf_counter()
+                mu_prefix = orig_encode([u[:, :prefix_t]])[0]
+                delta = mu_prefix[:, -1] - mu_prefix[:, -2]
+                abs_delta = delta.abs() if hasattr(delta, "abs") else np.abs(delta)
+                mean_diff = float(abs_delta.mean().item())
+                max_diff = float(abs_delta.max().item())
+                if mean_diff <= mean_tol and max_diff <= max_tol and mu_prefix.shape[1] >= 2:
+                    total_iters = 1 + (shape[1] - 1) // 4
+                    rem = total_iters - mu_prefix.shape[1]
+                    last_slice = mu_prefix[:, -1:]
+                    if hasattr(last_slice, "expand"):
+                        tail = last_slice.expand(-1, rem, -1, -1)
+                    else:
+                        tail = np.broadcast_to(last_slice, (mu_prefix.shape[0], rem, *mu_prefix.shape[2:]))
+                    out = concat([mu_prefix, tail], dim=1)
+                    if hasattr(out, "contiguous"):
+                        out = out.contiguous()
+                    log.info(
+                        "Causal zero-tail VAE fast-path: T=%d -> prefix=%d (%d iters) in %.1f ms (mean_diff=%.2e, max_diff=%.2e)",
+                        shape[1],
+                        prefix_t,
+                        mu_prefix.shape[1],
+                        (time.perf_counter() - t0) * 1000.0,
+                        mean_diff,
+                        max_diff,
+                    )
+                    results.append(out)
+                    continue
+                log.warning(
+                    "Causal zero-tail VAE fast-path fell back to full encode (mean_diff=%.3e, max_diff=%.3e)",
+                    mean_diff,
+                    max_diff,
+                )
+            results.append(orig_encode([u])[0])
+        return results
+
+    vae.encode = _fast_encode
+    vae._causal_zero_tail_wrapped = True
+    return True
 
 
 def _make_default_pil_image(width: int, height: int) -> Image.Image:
@@ -255,6 +337,7 @@ class WorldEngine:
         self._expected_gen_id = 0
         self._active_gen_id = 0
         self._last_chunk_t0: float | None = None
+        self._last_chunk_gen_id: int | None = None
         self._last_chunk_gen_ms: float = 0.0
         self.error: BaseException | None = None
         self.total_frames_emitted = 0
@@ -356,6 +439,7 @@ class WorldEngine:
         self.width, self.height = output_size(*self._active_img.size, max_area=self.cfg.max_area)
         t0 = time.monotonic()
         self._pipe = build_pipe(ckpt_dir, assets_dir, preset=self.cfg.preset)
+        install_causal_zero_tail_vae_fastpath(self._pipe)
         alloc, peak = _query_vram_gb()
         self.peak_vram_gb = max(self.peak_vram_gb, peak)
         log.info(
@@ -551,9 +635,16 @@ class WorldEngine:
                 rgb_batch = buf
 
             if off == 0:
-                if self._last_chunk_t0 is not None:
+                if (
+                    rollout_chunk_id > 0
+                    and self._last_chunk_t0 is not None
+                    and self._last_chunk_gen_id == gen_id
+                ):
                     self._last_chunk_gen_ms = (t0 - self._last_chunk_t0) * 1000.0
+                else:
+                    self._last_chunk_gen_ms = 0.0
                 self._last_chunk_t0 = t0
+                self._last_chunk_gen_id = gen_id
                 if not self._warm_ready.is_set() and global_chunk_id >= warm_target:
                     self._warm_ready.set()
                     log.info("WorldEngine warm-up completed at chunk %d", global_chunk_id)

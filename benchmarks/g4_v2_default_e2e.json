@@ -1,0 +1,41 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "scenario": "default",
+  "url": "wss://colab.diokong.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 160,
+  "ttff_ms": 1825.31,
+  "effective_fps": 18.13,
+  "frame_interval_p50_ms": 24.69,
+  "frame_interval_p95_ms": 264.68,
+  "chunk_gen_p50_ms": 785.66,
+  "encode_p50_ms": 9.48,
+  "frame_size_avg_kb": 83.61,
+  "bandwidth_mbps": 11.84,
+  "vram_max_gb": 22.84,
+  "ack_latency_p50_ms": 0.4,
+  "reset_latency_ms": 1739.7,
+  "last_ack_event_id": 1,
+  "map_updates_received": 2,
+  "map_recon_p50_ms": 2053.03,
+  "last_map_summary": {
+    "chunk_id": 22,
+    "points_count": 2000,
+    "consensus_points": 3287,
+    "total_voxels": 6777,
+    "explored_ratio": 1.0,
+    "nearest_obstacle_dist": 0.92,
+    "collision_risk": 0.0,
+    "d_ref": 0.2793
+  },
+  "ply_points_written": 2000,
+  "exported_artifacts": {
+    "out": "benchmarks/g4_v2_default_e2e.json",
+    "video": "recordings/g4_v2_default/video.mp4",
+    "ply": "recordings/g4_v2_default/pointcloud_final.ply",
+    "frames_csv": "benchmarks/g4_v2_default_frames.csv",
+    "map_csv": "benchmarks/g4_v2_default_map.csv",
+    "record_msgpack": "recordings/g4_v2_default/recording.msgpack"
+  },
+  "timestamp_utc": "2026-12-14T10:34:11Z"
+}

@@ -1,0 +1,5 @@
+map_seq,rel_ts_s,phase,chunk_id,points_count,consensus_points,total_voxels,explored_ratio,nearest_obstacle_dist,collision_risk,d_ref,recon_ms,map_tx,map_ty,map_tz
+1,5.3783,walk_forward_wall,8,2000,2392,4241,1.0,1.116,0.0,0.2056,2683.15,0.053148,0.003561,0.020363
+2,6.9942,pitch_up_sky,11,2000,2612,4661,1.0,1.112,0.0,0.2056,1475.26,0.050416,0.003618,0.022023
+3,8.0245,fast_spin_yaw,12,2000,2934,5147,1.0,1.05,0.0,0.2056,1143.19,0.042323,0.009211,0.082512
+4,9.5095,hot_reset,13,2000,3044,6174,1.0,0.935,0.0,0.2056,1363.7,0.043112,0.010783,0.180354

@@ -12,12 +12,16 @@
 2. 核对通信协议：[`../protocol.md`](../protocol.md)（v0.2）。
 3. 本地启动 Mock 推流服务器（0 算力消耗，协议与真机 `server/ws_server.py` 100% 对齐）：
    ```bash
+   # 合成渲染模式
    ./.venv/bin/python scripts/mock_server.py
+   # 或使用 Wenhao 导出的 G4 真机录包离线循环回放（调优空间锐化/光色耦合/3D 雷达推荐）
+   ./.venv/bin/python scripts/mock_server.py --replay recordings/g4_v2_default/recording.msgpack --fps 16
    ```
-4. 需要真实 Colab G4 联调时，微信联系 Wenhao 启动云端服务，并将前端 WebSocket 地址切至 `wss://colab.diokong.com/v1/realtime_video/generate`。
+4. 需要真实 Colab G4 联调时，先用浏览器或 `curl https://colab.diokong.com/health` 确认 `"warm": true`（未开启可微信联系 Wenhao 启动），再将前端 WebSocket 地址切至 `wss://colab.diokong.com/v1/realtime_video/generate`。
 
 ### 与后端对接必知（2026-12-14 更新）
 - **错误消息处理**：若 `init` 上传的首帧不是严格 `16:9`（或深度格式错误），服务端（含 `mock_server.py`）会返回 `{"type": "error", "code": "invalid_first_frame | invalid_first_depth", ...}` 且不发 `ready`，前端务必处理 `type == "error"` 以防卡死。
+- **HTTP `/health` 探活**：真机与 `mock_server.py` 均在同端口提供 `GET /health`（`/healthz`）JSON 接口（含 `warm`、`engine`、`recon_backend`、`vram_used_gb` 等），联调前可 1 秒确认后端就绪状态；离线 `--replay` 模式下 `ready.engine == "replay"`（并附带 `source_engine`）。
 - **开局 `1.0 s` 校准微运镜**：每次 `init` / `reset`（不含动态 `prompt` 切换）后前 `1.0 s`，服务端执行确定性侧移校准并忽略玩家输入（结束时自动清零鼠标增量），前端可按需显示 1 秒校准提示。
 - **同步与同尺度位姿**：`frame.ack_event_id`、逐 latent `pose_c2w` 及与 `points_xyz` 同尺度对齐的 `pose_map_c2w` 均已在真机就绪；Three.js 相机 `vFOV` 可选参考 `~58.7°`（对应 `hFOV ≈ 90°`）以匹配背景透视。
 

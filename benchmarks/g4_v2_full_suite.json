@@ -1,0 +1,40 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "scenario": "full_suite",
+  "url": "wss://colab.diokong.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 192,
+  "ttff_ms": 1839.97,
+  "effective_fps": 11.4,
+  "frame_interval_p50_ms": 25.72,
+  "frame_interval_p95_ms": 243.13,
+  "chunk_gen_p50_ms": 830.71,
+  "encode_p50_ms": 9.68,
+  "frame_size_avg_kb": 91.92,
+  "bandwidth_mbps": 8.18,
+  "vram_max_gb": 21.05,
+  "ack_latency_p50_ms": 1601.37,
+  "reset_latency_ms": 7420.18,
+  "last_ack_event_id": 6,
+  "map_updates_received": 4,
+  "map_recon_p50_ms": 1422.06,
+  "last_map_summary": {
+    "chunk_id": 13,
+    "points_count": 2000,
+    "consensus_points": 2683,
+    "total_voxels": 5818,
+    "explored_ratio": 1.0,
+    "nearest_obstacle_dist": 0.954,
+    "collision_risk": 0.0,
+    "d_ref": 0.2133
+  },
+  "ply_points_written": 2000,
+  "exported_artifacts": {
+    "video": "recordings/g4_v2_full_suite/video.mp4",
+    "ply": "recordings/g4_v2_full_suite/pointcloud_final.ply",
+    "frames_csv": "benchmarks/g4_v2_full_suite_frames.csv",
+    "map_csv": "benchmarks/g4_v2_full_suite_map.csv",
+    "record_msgpack": "recordings/g4_v2_full_suite/recording.msgpack"
+  },
+  "timestamp_utc": "2026-12-14T10:47:31Z"
+}

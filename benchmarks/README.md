@@ -8,5 +8,10 @@
 - `g4_lingbot_map2_probe.json` — 同卡 `LingBot-Map 2.0` 3D 重建探针实测（`96.8 ms/帧`, `+10.47 GB VRAM`, `83.9%` 多视角体素共识, `12.6%` Action-Geometry Slip）
 - `g4_diokong_dual_stream_e2e.json` — Colab G4 → `wss://colab.diokong.com` 双流（`frame` + `map_update`）端到端实测（`18.36 FPS`, `6.17 Mbps`, `349.5 ms` 热重置）
 
-## 后续计划消融记录
-- `ablation_*.json` — 后期消融实验原始数据（例如：`use_raw_first_frame=False vs True` 前缀首帧来源 A/B 对照、开局 `1.0 s` 确定性侧移校准与 3 级 `persistent` 门控稳定性/VRAM 对比、不同 WebP 质量与带宽权衡、是否开启 3D 重建的同卡 FPS/VRAM 对比、前端 Bilinear vs 空间清晰化耗时对比等）
+## v2 后端加固与三组 A/B 消融实测（2026-12-14）
+> 详细分析与表格见 [`g4_v2_ablation_report.md`](./g4_v2_ablation_report.md)。
+- `g4_v2_default_e2e.json` / `g4_v2_default_frames.csv` / `g4_v2_default_map.csv` — 默认配置 160 帧（WebP q88 + 热重置，`18.13 FPS`, `11.84 Mbps`, `22.84 GB VRAM`, 3287 共识点）
+- `g4_v2_full_suite.json` / `g4_v2_full_suite_frames.csv` / `g4_v2_full_suite_map.csv` — 7 阶段 `full_suite` 192 帧（`11.40 FPS` 含动态 Prompt 与热重置，`21.05 GB VRAM`, 2683 共识点）
+- `ablation_raw_first_frame_on_full_suite.json` (+ `_frames.csv` / `_map.csv`) — 消融组 1 Treatment（`USE_RAW_FIRST_FRAME=1`，`11.44 FPS`, 3044 共识点 `+13.46%`）
+- `ablation_intro_sweep_on_idle.json` (+ `_map.csv`) vs `ablation_intro_sweep_off_idle.json` (+ `_map.csv`) — 消融组 2 静置开局对比（开启 `1.0 s` 扫掠：2450 共识点 / `d_ref=0.1995` / 障碍距 `1.171`；关闭：663 共识点 / `d_ref=0.1143` 塌缩 42.7% / 障碍距 `8.0` 丢失）
+- `ablation_codec_webp_q75.json` / `ablation_codec_webp_q88.json` / `ablation_codec_webp_q95.json` / `ablation_codec_jpeg_q88.json` — 消融组 3 编码质量与格式对比（`20.26–20.38 FPS`，WebP q88 `14.82 Mbps`，JPEG q88 `1.74 ms` 编码 / `10.66 Mbps`）

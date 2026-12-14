@@ -1,0 +1,38 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "scenario": "idle",
+  "url": "wss://colab.diokong.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 96,
+  "ttff_ms": 1757.56,
+  "effective_fps": 20.28,
+  "frame_interval_p50_ms": 25.69,
+  "frame_interval_p95_ms": 274.42,
+  "chunk_gen_p50_ms": 787.26,
+  "encode_p50_ms": 9.8,
+  "frame_size_avg_kb": 98.23,
+  "bandwidth_mbps": 15.56,
+  "vram_max_gb": 21.16,
+  "ack_latency_p50_ms": null,
+  "reset_latency_ms": null,
+  "last_ack_event_id": 1,
+  "map_updates_received": 1,
+  "map_recon_p50_ms": 3261.4,
+  "last_map_summary": {
+    "chunk_id": 55,
+    "points_count": 2000,
+    "consensus_points": 2450,
+    "total_voxels": 4031,
+    "explored_ratio": 1.0,
+    "nearest_obstacle_dist": 1.171,
+    "collision_risk": 0.0,
+    "d_ref": 0.1995
+  },
+  "ply_points_written": 2000,
+  "exported_artifacts": {
+    "video": "recordings/ablation_intro_sweep_on/video.mp4",
+    "ply": "recordings/ablation_intro_sweep_on/pointcloud_final.ply",
+    "map_csv": "benchmarks/ablation_intro_sweep_on_idle_map.csv"
+  },
+  "timestamp_utc": "2026-12-14T10:48:15Z"
+}
