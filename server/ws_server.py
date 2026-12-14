@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import json
 import logging
 import time
@@ -20,12 +21,38 @@ from pathlib import Path
 from typing import Any
 
 import msgspec.msgpack
+import numpy as np
 import websockets
 
 from .recon_3d import MapUpdatePacket, ReconConfig, StreamingRecon3D
 from .world_engine import EncodedFramePacket, EngineConfig, WorldEngine
 
 log = logging.getLogger("server.ws_server")
+
+
+def _decode_first_depth_m(raw: bytes, expected_hw: tuple[int, int]) -> np.ndarray:
+    """Decode optional `init.first_depth_m` (.npy float32 array or raw C-contiguous HxW float32)."""
+    if not raw:
+        raise ValueError("first_depth_m must not be empty")
+    if raw.startswith(b"\x93NUMPY"):
+        try:
+            arr = np.load(io.BytesIO(raw), allow_pickle=False)
+        except Exception as exc:
+            raise ValueError(f"Invalid .npy first_depth_m payload: {exc}") from exc
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim == 3 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        if arr.ndim != 2:
+            raise ValueError(f"first_depth_m .npy must be 2D, got shape {arr.shape}")
+        return arr
+
+    h, w = expected_hw
+    expected_bytes = h * w * 4
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"Raw first_depth_m must have {expected_bytes} float32 bytes for {w}x{h}, got {len(raw)}"
+        )
+    return np.frombuffer(raw, dtype="<f4").reshape(h, w).copy()
 
 
 class RealtimeStreamingServer:
@@ -139,6 +166,31 @@ class RealtimeStreamingServer:
                         first_frame = msg.get("first_frame")
                         if first_frame is not None and not isinstance(first_frame, (bytes, bytearray)):
                             first_frame = None
+                        parsed_depth_m: np.ndarray | None = None
+                        raw_depth = msg.get("first_depth_m")
+                        if (
+                            self.recon is not None
+                            and self.recon.cfg.enable_metric_depth_anchor
+                            and isinstance(raw_depth, (bytes, bytearray))
+                            and len(raw_depth) > 0
+                        ):
+                            try:
+                                parsed_depth_m = _decode_first_depth_m(
+                                    bytes(raw_depth), (self.engine.height, self.engine.width)
+                                )
+                            except ValueError as exc:
+                                log.warning("Rejected invalid init first_depth_m: %s", exc)
+                                await ws.send(
+                                    msgspec.msgpack.encode(
+                                        {
+                                            "type": "error",
+                                            "code": "invalid_first_depth",
+                                            "message": str(exc),
+                                            "server_ts_ms": int(time.time() * 1000),
+                                        }
+                                    )
+                                )
+                                continue
                         try:
                             self.engine.configure_session(
                                 prompt=msg.get("prompt"),
@@ -159,6 +211,8 @@ class RealtimeStreamingServer:
                                 )
                             )
                             continue
+                        if self.recon is not None:
+                            self.recon.set_first_depth_m(parsed_depth_m)
                         ready_msg = msgspec.msgpack.encode(
                             {
                                 "type": "ready",
@@ -311,6 +365,9 @@ def main() -> None:
     parser.add_argument("--frame-num", type=int, default=2401)
     parser.add_argument("--quality", type=int, default=75)
     parser.add_argument("--dry-chunk-seconds", type=float, default=0.25)
+    parser.add_argument("--disable-intro-sweep", action="store_true")
+    parser.add_argument("--use-raw-first-frame", action="store_true")
+    parser.add_argument("--enable-metric-depth-anchor", action="store_true")
     parser.add_argument("--metrics-out", default=None)
     args = parser.parse_args()
 
@@ -326,11 +383,14 @@ def main() -> None:
         frame_num=args.frame_num,
         output_quality=args.quality,
         dry_chunk_seconds=args.dry_chunk_seconds,
+        enable_intro_sweep=not args.disable_intro_sweep,
+        use_raw_first_frame=args.use_raw_first_frame,
     )
     recon_cfg = ReconConfig(
         backend=args.recon_backend,
         map2_repo=args.map2_repo,
         weights_dir=args.map2_weights,
+        enable_metric_depth_anchor=args.enable_metric_depth_anchor,
     )
     try:
         asyncio.run(serve_forever(cfg, args.host, args.port, recon_cfg=recon_cfg, metrics_out=args.metrics_out))

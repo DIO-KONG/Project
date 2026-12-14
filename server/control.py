@@ -172,6 +172,25 @@ class StreamingControl:
     _pending_switch: PendingRolloutSwitch | None = field(default=None, init=False)
     _last_event_id: int = field(default=0, init=False)
     _intrinsics: tuple[float, float, float, float] = field(default=(0.85, 1.47, 0.5, 0.5), init=False)
+    _intro_remaining: int = field(default=0, init=False)
+    _intro_delta_xyz: np.ndarray = field(
+        default_factory=lambda: np.array([0.35, 0.0, 0.15], dtype=np.float64), init=False
+    )
+
+    def arm_intro_sweep(
+        self,
+        n_latents: int = 4,
+        delta_xyz: tuple[float, float, float] = (0.35, 0.0, 0.15),
+    ) -> None:
+        """Arm deterministic calibration translation slots executed after anchor slot 0."""
+        with self._lock:
+            self._intro_remaining = max(0, int(n_latents))
+            self._intro_delta_xyz = np.asarray(delta_xyz, dtype=np.float64)
+
+    @property
+    def intro_sweep_remaining(self) -> int:
+        with self._lock:
+            return self._intro_remaining
 
     def update_actions(self, actions: list[str], event_id: int | None = None) -> None:
         """Set currently held movement/look keys (state mode)."""
@@ -255,6 +274,7 @@ class StreamingControl:
             self._pending_se3_c2w = None
             self._mouse_yaw_deg = 0.0
             self._mouse_pitch_deg = 0.0
+            self._intro_remaining = 0
 
     def get_current_pose_c2w(self) -> list[list[float]]:
         """Return the latest camera-to-world SE(3) matrix as a nested float list."""
@@ -311,28 +331,46 @@ class StreamingControl:
                 framewise[0] = np.eye(4, dtype=np.float64)
                 start_idx = 1
 
-            if se3_targets is not None:
-                # Resample client-supplied c2w poses to n_latents and compute relative transforms:
-                #   T_rel[i] = (T_prev)^{-1} @ T_target[i]
-                for i in range(start_idx, n_latents):
-                    src_idx = min(len(se3_targets) - 1, int(i * len(se3_targets) / max(1, n_latents)))
-                    target = se3_targets[src_idx]
-                    rel = np.linalg.inv(self._current_c2w) @ target
-                    rel[:3, :3] = project_to_so3(rel[:3, :3])
-                    rel[:3, 3] = _clamp_vec3(rel[:3, 3], self.max_translation_step)
-                    self._current_c2w = sanitize_se3(self._current_c2w @ rel)
-                    framewise[i] = rel
-            else:
-                active_slots = max(1, n_latents - start_idx)
-                yaw_per_slot = yaw_rem / active_slots
-                pitch_per_slot = pitch_rem / active_slots
-                for i in range(start_idx, n_latents):
-                    slot_keys = (
-                        per_slot[min(len(per_slot) - 1, i)] if per_slot is not None else held
-                    )
-                    delta = self._delta_from_keys(slot_keys, yaw_per_slot, pitch_per_slot)
+            intro_slots_here = min(self._intro_remaining, max(0, n_latents - start_idx))
+            if intro_slots_here > 0:
+                # Discard any player mouse look accumulated during deterministic calibration
+                # so post-intro handoff has zero sudden camera snap.
+                yaw_rem = 0.0
+                pitch_rem = 0.0
+                step_vec = _clamp_vec3(self._intro_delta_xyz, self.max_translation_step)
+                for i in range(start_idx, start_idx + intro_slots_here):
+                    delta = np.eye(4, dtype=np.float64)
+                    delta[:3, 3] = step_vec
                     self._current_c2w = sanitize_se3(self._current_c2w @ delta)
                     framewise[i] = delta
+                    self._intro_remaining -= 1
+                player_start = start_idx + intro_slots_here
+            else:
+                player_start = start_idx
+
+            if player_start < n_latents:
+                if se3_targets is not None:
+                    # Resample client-supplied c2w poses to n_latents and compute relative transforms:
+                    #   T_rel[i] = (T_prev)^{-1} @ T_target[i]
+                    for i in range(player_start, n_latents):
+                        src_idx = min(len(se3_targets) - 1, int(i * len(se3_targets) / max(1, n_latents)))
+                        target = se3_targets[src_idx]
+                        rel = np.linalg.inv(self._current_c2w) @ target
+                        rel[:3, :3] = project_to_so3(rel[:3, :3])
+                        rel[:3, 3] = _clamp_vec3(rel[:3, 3], self.max_translation_step)
+                        self._current_c2w = sanitize_se3(self._current_c2w @ rel)
+                        framewise[i] = rel
+                else:
+                    active_slots = max(1, n_latents - player_start)
+                    yaw_per_slot = yaw_rem / active_slots
+                    pitch_per_slot = pitch_rem / active_slots
+                    for i in range(player_start, n_latents):
+                        slot_keys = (
+                            per_slot[min(len(per_slot) - 1, i)] if per_slot is not None else held
+                        )
+                        delta = self._delta_from_keys(slot_keys, yaw_per_slot, pitch_per_slot)
+                        self._current_c2w = sanitize_se3(self._current_c2w @ delta)
+                        framewise[i] = delta
 
             return np.ascontiguousarray(framewise, dtype=np.float32)
 

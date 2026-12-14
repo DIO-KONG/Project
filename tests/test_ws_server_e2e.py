@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 
 import msgspec.msgpack
 import numpy as np
@@ -174,3 +175,54 @@ async def _run_reject_and_recover() -> None:
             assert engine.error is None
 
     engine.close(timeout=5.0)
+
+
+def test_prefix_sampling_exact_8_indices_and_raw_first_frame_toggle() -> None:
+    for chunk_size in (2, 4):
+        cfg = EngineConfig(
+            backend="dry",
+            width=256,
+            height=144,
+            chunk_size=chunk_size,
+            frame_num=65,
+            dry_chunk_seconds=0.01,
+            use_raw_first_frame=True,
+        )
+        engine = WorldEngine(cfg)
+        raw_buf = io.BytesIO()
+        # Solid bright-red 16:9 seed image so frame 0 raw RGB is unambiguously identifiable
+        Image.new("RGB", (256, 144), (240, 10, 10)).save(raw_buf, format="PNG")
+        events: list[tuple[int, int, int, np.ndarray]] = []
+        engine.register_3d_callback(
+            lambda gc, rc, fidx, rgb, _pose: events.append((gc, rc, fidx, rgb))
+        )
+        engine.build_and_start()
+        try:
+            engine.configure_session(prompt="Red ruin", first_frame_bytes=raw_buf.getvalue())
+            deadline = time.monotonic() + 5.0
+            # Wait until a few rollouts/chunks after init settle
+            while time.monotonic() < deadline and len(events) < 10:
+                time.sleep(0.02)
+            assert len(events) >= 9
+        finally:
+            engine.close(timeout=5.0)
+
+        # Find the rollout chunk_id=0 start after configure_session
+        start_pos = next(i for i, e in enumerate(events) if e[1] == 0 and e[2] == 0 and e[0] > 0)
+        post_init = events[start_pos:]
+        chunk0_frames = 4 * (chunk_size - 1) + 1
+        ridxs = [
+            (0 if rc == 0 else chunk0_frames + (rc - 1) * (4 * chunk_size)) + fidx
+            for _gc, rc, fidx, _rgb in post_init[:8]
+        ]
+        assert ridxs == [0, 2, 4, 6, 8, 10, 12, 14]
+        # Frame 0 with use_raw_first_frame=True matches raw red seed image
+        mean_rgb0 = post_init[0][3].mean(axis=(0, 1))
+        assert mean_rgb0[0] > 230 and mean_rgb0[1] < 20 and mean_rgb0[2] < 20
+
+    # dynamic_prompt must preserve player control and NOT re-arm intro sweep
+    engine2 = WorldEngine(EngineConfig(backend="dry", width=256, height=144, enable_intro_sweep=True))
+    engine2.control.arm_intro_sweep(0)
+    engine2.update_dynamic_prompt("Sudden storm")
+    engine2._apply_pending_switch()
+    assert engine2.control.intro_sweep_remaining == 0

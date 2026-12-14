@@ -74,6 +74,11 @@ class EngineConfig:
     output_format: str = "webp"
     output_quality: int = 88
     dry_chunk_seconds: float = 0.25
+    enable_intro_sweep: bool = True
+    intro_sweep_latents: int = 4
+    intro_sweep_delta_xyz: tuple[float, float, float] = (0.35, 0.0, 0.15)
+    prefix_sample_indices: tuple[int, ...] = (0, 2, 4, 6, 8, 10, 12, 14)
+    use_raw_first_frame: bool = False
 
 
 def _query_vram_gb() -> tuple[float, float]:
@@ -221,6 +226,12 @@ class WorldEngine:
         self._base_img = self._active_img.copy()
         self._last_rgb: np.ndarray | None = None
         self._state_lock = threading.Lock()
+        self._prefix_indices_set = frozenset(config.prefix_sample_indices)
+        self._prefix_max_idx = max(config.prefix_sample_indices) if config.prefix_sample_indices else -1
+        self._rollout_first_frame_rgb: np.ndarray = np.asarray(
+            self._active_img.resize((self.width, self.height), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
 
         self._pending_gpu: queue.Queue = queue.Queue()
         self._encoder_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webp-enc")
@@ -296,6 +307,15 @@ class WorldEngine:
         self._pipe.frame_sink = self._sink
         self._pipe.pose_provider = self.control.make_pose_provider()
         self._pipe.chunk_gate = self._chunk_gate
+        with self._state_lock:
+            self._rollout_first_frame_rgb = np.asarray(
+                self._active_img.resize((self.width, self.height), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+        if self.cfg.enable_intro_sweep:
+            self.control.arm_intro_sweep(
+                self.cfg.intro_sweep_latents, self.cfg.intro_sweep_delta_xyz
+            )
 
         self._running = True
         self._host_thread = threading.Thread(target=self._host_loop, name="world-host", daemon=True)
@@ -395,6 +415,10 @@ class WorldEngine:
                 self._active_img = Image.fromarray(self._last_rgb, mode="RGB")
             else:
                 self._active_img = self._base_img.copy()
+            self._rollout_first_frame_rgb = np.asarray(
+                self._active_img.resize((self.width, self.height), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
 
             if sw.prompt:
                 self._active_prompt = sw.prompt
@@ -403,6 +427,10 @@ class WorldEngine:
             self._active_gen_id = self._expected_gen_id
         if not sw.preserve_last_frame:
             self.control.reset_pose()
+            if self.cfg.enable_intro_sweep:
+                self.control.arm_intro_sweep(
+                    self.cfg.intro_sweep_latents, self.cfg.intro_sweep_delta_xyz
+                )
         for rcb in self._reset_callbacks:
             try:
                 rcb(not sw.preserve_last_frame)
@@ -511,15 +539,26 @@ class WorldEngine:
             self.peak_vram_gb = max(self.peak_vram_gb, peak_gb)
             pose_c2w = self.control.get_current_pose_c2w()
 
-            # Feed 3D sidecar: burst 8 frames across chunk 0 (every 2nd frame) for fast
-            # LingBot-Map 2.0 prefix init, then 1 keyframe/chunk (~1.2 Hz) in steady state.
+            # Feed 3D sidecar: collect exact 8 uniformly spaced prefix frames across the 1s
+            # intro sweep (rollout indices 0,2,...,14 regardless of chunk_size), then 1 kf/chunk.
             if self._chunk_3d_callbacks:
+                chunk0_frames = 4 * (self.cfg.chunk_size - 1) + 1
+                base_ridx = (
+                    0
+                    if rollout_chunk_id == 0
+                    else chunk0_frames + (rollout_chunk_id - 1) * self.frames_per_chunk
+                )
                 for i in range(len(rgb_batch)):
                     fidx = off + i
-                    is_init_burst = (rollout_chunk_id == 0 and fidx % 2 == 0)
-                    is_steady_kf = (rollout_chunk_id >= 1 and fidx == 0)
-                    if is_init_burst or is_steady_kf:
-                        kf = rgb_batch[i].copy()
+                    rollout_frame_idx = base_ridx + fidx
+                    is_init_prefix = rollout_frame_idx in self._prefix_indices_set
+                    is_steady_kf = rollout_frame_idx > self._prefix_max_idx and fidx == 0
+                    if is_init_prefix or is_steady_kf:
+                        if rollout_frame_idx == 0 and self.cfg.use_raw_first_frame:
+                            with self._state_lock:
+                                kf = self._rollout_first_frame_rgb.copy()
+                        else:
+                            kf = rgb_batch[i].copy()
                         for cb3d in self._chunk_3d_callbacks:
                             try:
                                 cb3d(global_chunk_id, rollout_chunk_id, fidx, kf, pose_c2w)

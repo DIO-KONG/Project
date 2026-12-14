@@ -61,6 +61,28 @@ class ReconConfig:
     max_persistent_keyframes: int = 300  # Stay inside 320-view video RoPE sweet spot
     target_explored_cells: int = 1000
     emit_min_interval_s: float = 0.45
+    d_ref_min_valid_ratio: float = 0.01
+    d_ref_fallback_quantile: float = 0.80
+    voxel_size_ratio: float = 0.015
+    enable_metric_depth_anchor: bool = False
+    metric_depth_min_m: float = 0.1
+    metric_depth_max_m: float = 100.0
+
+
+def _cover_resize_float2d(arr: np.ndarray, target_hw: tuple[int, int]) -> np.ndarray:
+    """Resize a 2D float32 array to `target_hw` using aspect-preserving cover + center crop."""
+    target_h, target_w = target_hw
+    raw_h, raw_w = arr.shape[:2]
+    arr_f32 = np.asarray(arr, dtype=np.float32)
+    if (raw_h, raw_w) == (target_h, target_w):
+        return arr_f32
+    scale = max(target_w / raw_w, target_h / raw_h)
+    resized_w, resized_h = round(raw_w * scale), round(raw_h * scale)
+    img_f = Image.fromarray(arr_f32, mode="F")
+    resized = img_f.resize((resized_w, resized_h), resample=Image.Resampling.BILINEAR)
+    left, top = (resized_w - target_w) // 2, (resized_h - target_h) // 2
+    cropped = resized.crop((left, top, left + target_w, top + target_h))
+    return np.asarray(cropped, dtype=np.float32)
 
 
 @dataclass
@@ -93,6 +115,9 @@ class TemporalVoxelMap:
         max_voxels: int = 40000,
         max_stream_points: int = 2000,
         target_explored_cells: int = 1000,
+        d_ref_min_valid_ratio: float = 0.01,
+        d_ref_fallback_quantile: float = 0.80,
+        voxel_size_ratio: float = 0.015,
     ) -> None:
         self.conf_threshold = conf_threshold
         self.min_hits = min_hits
@@ -100,8 +125,13 @@ class TemporalVoxelMap:
         self.max_voxels = max_voxels
         self.max_stream_points = max_stream_points
         self.target_explored_cells = max(1, target_explored_cells)
+        self.d_ref_min_valid_ratio = d_ref_min_valid_ratio
+        self.d_ref_fallback_quantile = d_ref_fallback_quantile
+        self.voxel_size_ratio = voxel_size_ratio
 
         self.d_ref: float | None = None
+        self.output_scale: float | None = None
+        self.metric_calibrated: bool = False
         self.voxel_size: float = 0.01
         self._step = 0
         # key=(vx, vy, vz) -> [hits, sx, sy, sz, sr, sg, sb, last_step]
@@ -112,9 +142,69 @@ class TemporalVoxelMap:
     def clear(self) -> None:
         self._voxels.clear()
         self.d_ref = None
+        self.output_scale = None
+        self.metric_calibrated = False
         self._step = 0
         self._last_pose_map = np.eye(4, dtype=np.float32)
         self._last_nearest_norm = 1.0
+
+    def get_output_scale(self) -> float:
+        """Return export scale factor (1/d_ref normalized, or metric meters/unit when anchored)."""
+        if self.output_scale is not None:
+            return self.output_scale
+        return 1.0 / (self.d_ref or 1.0)
+
+    def calibrate_from_prefix(
+        self,
+        depths: list[np.ndarray],
+        confs: list[np.ndarray],
+        *,
+        first_depth_m: np.ndarray | None = None,
+        metric_depth_min_m: float = 0.1,
+        metric_depth_max_m: float = 100.0,
+    ) -> tuple[float, float]:
+        """Calibrate `d_ref` jointly over high-confidence prefix pixels & optional metric depth."""
+        d_all = np.concatenate([np.asarray(d, dtype=np.float32).ravel() for d in depths])
+        c_all = np.concatenate([np.asarray(c, dtype=np.float32).ravel() for c in confs])
+        valid = np.isfinite(d_all) & (d_all > 1e-4)
+        high_conf = valid & (c_all >= self.conf_threshold)
+
+        if np.any(valid):
+            min_hc = max(1, int(np.sum(valid) * self.d_ref_min_valid_ratio))
+            if int(np.sum(high_conf)) >= min_hc:
+                d_ref = float(np.median(d_all[high_conf]))
+            else:
+                q_val = float(np.quantile(c_all[valid], self.d_ref_fallback_quantile))
+                top = valid & (c_all >= q_val)
+                d_ref = float(np.median(d_all[top])) if np.any(top) else float(np.median(d_all[valid]))
+        else:
+            d_ref = 1.0
+
+        self.d_ref = max(0.05, d_ref)
+        self.voxel_size = max(0.005, self.voxel_size_ratio * self.d_ref)
+        self.output_scale = 1.0 / self.d_ref
+        self.metric_calibrated = False
+
+        if first_depth_m is not None and len(depths) > 0:
+            d0 = np.asarray(depths[0], dtype=np.float32)
+            c0 = np.asarray(confs[0], dtype=np.float32)
+            gt0 = _cover_resize_float2d(first_depth_m, d0.shape)
+            gt_valid = (
+                np.isfinite(gt0)
+                & (gt0 >= metric_depth_min_m)
+                & (gt0 <= metric_depth_max_m)
+                & np.isfinite(d0)
+                & (d0 > 1e-4)
+            )
+            gt_hc = gt_valid & (c0 >= self.conf_threshold)
+            mask = gt_hc if int(np.sum(gt_hc)) >= 16 else gt_valid
+            if np.any(mask):
+                s_metric = float(np.median(gt0[mask] / d0[mask]))
+                if np.isfinite(s_metric) and s_metric > 1e-4:
+                    self.output_scale = s_metric
+                    self.metric_calibrated = True
+
+        return self.d_ref, self.output_scale
 
     def integrate(
         self,
@@ -129,10 +219,7 @@ class TemporalVoxelMap:
         self._last_pose_map = np.asarray(T_c2w, dtype=np.float32)
 
         if self.d_ref is None:
-            finite = depth[np.isfinite(depth) & (depth > 1e-4)]
-            self.d_ref = float(np.median(finite)) if finite.size > 0 else 1.0
-            self.d_ref = max(0.05, self.d_ref)
-            self.voxel_size = max(0.005, 0.015 * self.d_ref)
+            self.calibrate_from_prefix([depth], [conf])
 
         d_ref = self.d_ref
         d_min, d_max = 0.12 * d_ref, 8.0 * d_ref
@@ -245,7 +332,7 @@ class TemporalVoxelMap:
         else:
             selected = consensus
 
-        d_scale = 1.0 / (self.d_ref or 1.0)
+        d_scale = self.get_output_scale()
         xyz = [
             [
                 round((a[1] / a[0]) * d_scale, 3),
@@ -273,6 +360,9 @@ class StreamingRecon3D:
             max_voxels=config.max_voxels,
             max_stream_points=config.max_stream_points,
             target_explored_cells=config.target_explored_cells,
+            d_ref_min_valid_ratio=config.d_ref_min_valid_ratio,
+            d_ref_fallback_quantile=config.d_ref_fallback_quantile,
+            voxel_size_ratio=config.voxel_size_ratio,
         )
         self._callbacks: list[Callable[[MapUpdatePacket], None]] = []
         self._queue: queue.Queue = queue.Queue(maxsize=12)
@@ -285,6 +375,8 @@ class StreamingRecon3D:
         self._frames_in_rollout = 0
         self._persistent_in_rollout = 0
         self._pending_rgbs: list[np.ndarray] = []
+        self._depth_lock = threading.Lock()
+        self._active_first_depth_m: np.ndarray | None = None
         self._last_emit_ts = 0.0
         self._reset_flag = threading.Event()
         self.updates_emitted = 0
@@ -292,6 +384,11 @@ class StreamingRecon3D:
 
     def register_map_callback(self, cb: Callable[[MapUpdatePacket], None]) -> None:
         self._callbacks.append(cb)
+
+    def set_first_depth_m(self, depth_m: np.ndarray | None) -> None:
+        """Set or clear the optional metric depth anchor for the active session."""
+        with self._depth_lock:
+            self._active_first_depth_m = None if depth_m is None else np.asarray(depth_m, dtype=np.float32).copy()
 
     def start(self) -> None:
         if self.cfg.backend == "none" or self._worker is not None:
@@ -453,6 +550,29 @@ class StreamingRecon3D:
             batch_rgbs = [rgb_u8] * (n_out - len(self._pending_rgbs)) + self._pending_rgbs
         self._pending_rgbs.clear()
 
+        if n_out > 1 and self._vmap.d_ref is None:
+            prefix_depths = [pred["depth"][j, :, :, 0] for j in range(n_out)]
+            prefix_confs = [pred["depth_conf"][j] for j in range(n_out)]
+            depth_m: np.ndarray | None = None
+            if self.cfg.enable_metric_depth_anchor:
+                with self._depth_lock:
+                    if self._active_first_depth_m is not None:
+                        depth_m = self._active_first_depth_m.copy()
+            d_ref, scale = self._vmap.calibrate_from_prefix(
+                prefix_depths,
+                prefix_confs,
+                first_depth_m=depth_m,
+                metric_depth_min_m=self.cfg.metric_depth_min_m,
+                metric_depth_max_m=self.cfg.metric_depth_max_m,
+            )
+            log.info(
+                "Calibrated %d-frame prefix: d_ref=%.4f, output_scale=%.4f (metric=%s)",
+                n_out,
+                d_ref,
+                scale,
+                self._vmap.metric_calibrated,
+            )
+
         nearest_norm, risk = 1.0, 0.0
         last_T = np.eye(4, dtype=np.float32)
         for j in range(n_out):
@@ -481,7 +601,7 @@ class StreamingRecon3D:
 
         xyz, rgb, explored_ratio, consensus_count = self._vmap.snapshot()
         pose_scaled = np.asarray(pose_map, dtype=np.float32).copy()
-        d_scale = 1.0 / (self._vmap.d_ref or 1.0)
+        d_scale = self._vmap.get_output_scale()
         pose_scaled[:3, 3] *= d_scale
 
         pkt = MapUpdatePacket(

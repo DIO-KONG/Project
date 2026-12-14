@@ -93,3 +93,28 @@ def test_rollout_switch_raises_reset_on_next_chunk() -> None:
     assert sw.prompt == "Thunderstorm over ruins"
     assert sw.preserve_last_frame is True
     assert ctrl.consume_rollout_switch() is None
+
+
+def test_intro_sweep_preset_sequence_and_clean_handoff() -> None:
+    ctrl = StreamingControl()
+    ctrl.arm_intro_sweep(n_latents=4, delta_xyz=(0.35, 0.0, 0.15))
+    # Player holds S and violently moves mouse during deterministic intro
+    ctrl.update_actions(["S"])
+    ctrl.add_mouse_delta(dx_px=5000.0, dy_px=-2000.0)
+
+    rel0 = ctrl.sample_relative_poses(chunk_id=0, n_latents=4)
+    assert np.allclose(rel0[0], np.eye(4), atol=1e-6)
+    for k in (1, 2, 3):
+        assert np.allclose(rel0[k, :3, :3], np.eye(3), atol=1e-6)
+        assert np.allclose(rel0[k, :3, 3], [0.35, 0.0, 0.15], atol=1e-5)
+    assert ctrl.intro_sweep_remaining == 1
+
+    # Chunk 1 slot 0 finishes the 4th intro latent; slots 1..3 hand off cleanly to player "S"
+    rel1 = ctrl.sample_relative_poses(chunk_id=1, n_latents=4)
+    assert ctrl.intro_sweep_remaining == 0
+    assert np.allclose(rel1[0, :3, :3], np.eye(3), atol=1e-6)
+    assert np.allclose(rel1[0, :3, 3], [0.35, 0.0, 0.15], atol=1e-5)
+    for k in (1, 2, 3):
+        # Zero snap-jerk from stale intro mouse delta; pure backward walk [0, 0, -0.5]
+        assert np.allclose(rel1[k, :3, :3], np.eye(3), atol=1e-6)
+        assert np.allclose(rel1[k, :3, 3], [0.0, 0.0, -0.5], atol=1e-5)
