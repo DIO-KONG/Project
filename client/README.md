@@ -16,4 +16,9 @@
 - 不做客户端 4× RIFE/光流强行插帧，不依赖 NVIDIA DLSS；
 - 不在神经背景地面中放置世界系 3D 实体（`LingBot-World` 无逐帧 Z-buffer 且实测存在 12.6% Action-Geometry Slip）。
 
+## 与后端对接必知（2026-12-14 更新）
+- **显式处理 `type == "error"`**：非 `16:9` 首帧或非法 `first_depth_m` 会触发服务端返回 `{"type": "error", "code": "invalid_first_frame | invalid_first_depth", ...}`（不发 `ready`、不断连），切勿只等 `ready` 造成阻塞；
+- **开局 `1.0 s` 确定性校准微运镜**：`init` / `reset` 后前 `1.0 s` 服务端执行纯平移侧移校准并忽略玩家输入（`dynamic_prompt` 不触发，结束后清零累积鼠标增量）；
+- **同步与同尺度信号**：`frame.ack_event_id` 与逐 latent `pose_c2w` 已就绪，`map_update.pose_map_c2w[:3, 3]` 与 `points_xyz` 严格同尺度对齐，碰撞信号已含 360°+前向平滑（Three.js 前景相机 `vFOV` 可选参考对齐 `~58.7°` / `hFOV ≈ 90°`）。
+
 > 提醒：所有核心 CG 文件须包含清晰数学推导与坐标系约定注释，确保答辩可独立推导。

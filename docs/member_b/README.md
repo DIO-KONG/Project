@@ -16,5 +16,10 @@
    ```
 4. 需要真实 Colab G4 联调时，微信联系 Wenhao 启动云端服务，并将前端 WebSocket 地址切至 `wss://colab.diokong.com/v1/realtime_video/generate`。
 
+### 与后端对接必知（2026-12-14 更新）
+- **错误消息处理**：若 `init` 上传的首帧不是严格 `16:9`（或深度格式错误），服务端（含 `mock_server.py`）会返回 `{"type": "error", "code": "invalid_first_frame | invalid_first_depth", ...}` 且不发 `ready`，前端务必处理 `type == "error"` 以防卡死。
+- **开局 `1.0 s` 校准微运镜**：每次 `init` / `reset`（不含动态 `prompt` 切换）后前 `1.0 s`，服务端执行确定性侧移校准并忽略玩家输入（结束时自动清零鼠标增量），前端可按需显示 1 秒校准提示。
+- **同步与同尺度位姿**：`frame.ack_event_id`、逐 latent `pose_c2w` 及与 `points_xyz` 同尺度对齐的 `pose_map_c2w` 均已在真机就绪；Three.js 相机 `vFOV` 可选参考 `~58.7°`（对应 `hFOV ≈ 90°`）以匹配背景透视。
+
 ## 3. 个人开发与排障笔记
 - （在此记录关键 Shader 推导、帧调度参数调优与待同步到 `AI_Usage_Log.md` 的事项）
