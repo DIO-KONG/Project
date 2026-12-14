@@ -83,7 +83,7 @@
 │                                                                            │
 │  [1] World Engine (~18-20 FPS)         [2] 3D Perception Sidecar (~97ms/f) │
 │   lingbot-world-v2-realtime (sm_120)    LingBot-Map 2.0 (Streaming Recon)  │
-│   - FP8 DiT + SageAttention 2.2         - 接收运动门控异步关键帧 (~1-2 Hz)  │
+│   - FP8 DiT + SageAttention 2.2         - 1s 校准8帧前缀 + 3级 persistent 门控│
 │   - FP16 Chunked VAE (832x464)          - 输出体素投票 3D 点云 + T_map      │
 │   - pose_provider 接收 SE(3) + Prompt   - 输出碰撞风险 + 探索覆盖率          │
 │                     │                                    │                 │

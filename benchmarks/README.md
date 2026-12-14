@@ -9,4 +9,4 @@
 - `g4_diokong_dual_stream_e2e.json` — Colab G4 → `wss://colab.diokong.com` 双流（`frame` + `map_update`）端到端实测（`18.36 FPS`, `6.17 Mbps`, `349.5 ms` 热重置）
 
 ## 后续计划消融记录
-- `ablation_*.json` — 后期消融实验原始数据（例如：不同 WebP 质量与带宽权衡、运动门控 vs 机械抽帧点云稳定性、是否开启 3D 重建的同卡 FPS/VRAM 对比、前端 Bilinear vs 空间清晰化耗时对比等）
+- `ablation_*.json` — 后期消融实验原始数据（例如：`use_raw_first_frame=False vs True` 前缀首帧来源 A/B 对照、开局 `1.0 s` 确定性侧移校准与 3 级 `persistent` 门控稳定性/VRAM 对比、不同 WebP 质量与带宽权衡、是否开启 3D 重建的同卡 FPS/VRAM 对比、前端 Bilinear vs 空间清晰化耗时对比等）

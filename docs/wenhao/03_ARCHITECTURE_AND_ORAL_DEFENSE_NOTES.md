@@ -21,7 +21,7 @@
 你的直觉已经非常准确（约 90% 吻合），这里把每个模块的名字、数据形态和细节精确对齐到 `lingbot-world-v2-1.3b-causal-fast` 的真实实现：
 
 ### 1. 三路输入模态（全部条件化注入）
-1. **初始锚点图像（`first_frame`）**：一张带空间透视结构的 RGB 图像（如 `832×464` 场景首帧），经 **3D Causal VAE Encoder** 压缩到隐空间首帧 latent，作为整个世界的外观与几何锚点。
+1. **初始锚点图像（`first_frame`）**：一张带空间透视结构的 **严格 `16:9`（推荐 `832×464`，水平针孔 `hFOV ≈ 90°`）** RGB 图像（服务端强校验 16:9 并锁定 `832×464` 潜空间，避免 Inductor 重编译），经 **3D Causal VAE Encoder** 压缩到隐空间首帧 latent，作为整个世界的外观与几何锚点。
 2. **文本 Prompt（`prompt`）**：经 **UMT5-XXL Text Encoder**（`models_t5_umt5-xxl-enc-bf16.pth`，14B 共享文本编码器）编码为文本条件 Embedding（跨 chunk 缓存在 `crossattn_cache` 中，动态改 Prompt 时通过末帧锚点热切换重新编码）。
 3. **连续相机动作 / $SE(3)$ 位姿（`camera_actions` / `se3_pose`）**：
    - 前端按键（WASD/方向键/鼠标）或显式 $SE(3)$ 相机外参 $T_{c2w} \in SE(3)$ 传到 `server/control.py`；
@@ -65,8 +65,9 @@
    - Phase 0 实测世界模型 `key → pixel` 延迟约 `1.44 s`。为了达到游戏级手感，前端在 GLSL 片元着色器中利用玩家近 16 ms 的相对旋转 $\Delta R$ 和相机内参 $K$ 计算单应矩阵 $H = K \Delta R K^{-1}$，对当前最新视频帧做 **60 FPS 实时纯旋转重投影（Asynchronous Timewarp, ATW — 与 VR 头显原理同源！）**，将转头主观延迟从 `1500 ms` 压到 `< 16.7 ms`！
 3. **60 FPS 混合光栅化合成（Hybrid Rasterization Compositing in WebGL2 / Three.js）**：
    - 将 **16 FPS 异步到达的神经背景流**（经双缓冲异步 Ring Buffer + Pacer 解耦）与 **60 FPS 本地光栅化的 3D 前景物体、粒子、扫描线/色差/暗角自定义 GLSL Shader、实时遥测 HUD** 融合在同一 WebGL2 渲染管线中，绝不阻塞主渲染循环。
-4. **流式 3D 几何反演与空间碰撞（Phase 3 Bonus：`LingBot-Map` 实时点云重建）**：
-   - 神经视频本身没有显式 Z-buffer / 碰撞体；通过在同一张 RTX PRO 6000（空闲 56.5 GiB VRAM）旁路运行 `LingBot-Map`，从生成帧中实时恢复 3D 点云与深度几何，驱动前端 **3D 雷达小地图渲染、探索覆盖率统计与防穿墙碰撞检测** —— 真正打通 **Generative 2D → Explicit 3D Geometry → Interactive Gameplay** 的图形学闭环！
+4. **流式 3D 几何反演与空间碰撞（Phase 3 Bonus：`LingBot-Map 2.0` 实时点云重建与加固）**：
+   - 神经视频本身没有显式 Z-buffer / 碰撞体；通过在同一张 RTX PRO 6000（空闲 56.5 GiB VRAM）旁路运行 `LingBot-Map 2.0`，从生成帧中实时恢复 3D 点云与深度几何，驱动前端 **3D 雷达小地图渲染、探索覆盖率统计与防穿墙碰撞检测** —— 真正打通 **Generative 2D → Explicit 3D Geometry → Interactive Gameplay** 的图形学闭环！
+   - 答辩可讲的硬核工程加固点：**① 开局 `1.0 s` 确定性侧移+前移校准微运镜**（解决静止开局 8 帧无视差退化，并支持可选首帧真值深度绝对米制标定）；**② 稳态 3 级 `persistent=True/False` KV-Cache 门控**（保护 64 帧滑窗且允许高频率只读查询）；**③ 向量化真多帧体素投票**（修复同帧多像素刷票漏洞，`view_hits` 每帧至多 `+1`）；**④ 世界系垂直躯干带去地面 + 前向/360° 周向 + 2 帧防抖近距贴墙的混合碰撞引擎**（免疫低头误报与天空飞点）。
 
 ---
 

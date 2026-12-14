@@ -21,7 +21,7 @@
 | [`01_PROJECT_WALKTHROUGH.md`](./01_PROJECT_WALKTHROUGH.md) | `Project.pdf` 逐节深度精读、评分细则拆解、选题与架构建议 | 必读 |
 | [`02_AGENTS_MD_GUIDANCE.md`](./02_AGENTS_MD_GUIDANCE.md) | 通用 `AGENTS.md` 规范、多成员 Agent 身份隔离与 AI Harness 协作指南 | 必读 |
 | [`03_TEAM_DEV_SETUP.md`](./03_TEAM_DEV_SETUP.md) | 全员通用本地开发环境搭建、Mock Server 离线联调与 Git 协作规范 | 实操 |
-| [`04_PHASE1_DEVELOPMENT_GUIDE.md`](./04_PHASE1_DEVELOPMENT_GUIDE.md) | **Phase 1–3 开发实施指导**：三线并行任务方向与验收标准（截至 2026-12-13 已同步双流进展） | 实操 |
+| [`04_PHASE1_DEVELOPMENT_GUIDE.md`](./04_PHASE1_DEVELOPMENT_GUIDE.md) | **Phase 1–3 开发实施指导**：三线并行任务方向与验收标准（截至 2026-12-14 已同步后端工程加固进展） | 实操 |
 | [`05_ARCHITECTURE_DECISION_RECORD.md`](./05_ARCHITECTURE_DECISION_RECORD.md) | **架构方向与技术边界备忘录（ADR）**：实测物理边界、避坑反模式与开放设计空间说明 | 必读 |
 
 ### 协议与成员专属目录（`docs/`）
@@ -72,7 +72,7 @@
 | **Day 2** | **Phase 1：最小闭环与协议冻结** | 1. 封装 G4 端 WebSocket 推流服务（包装 `LiveSource` + `pose_provider`）<br>2. 打通 `colab ssh --proxy-mode` 本地端口转发<br>3. 冻结前后端协议 + 交付本地 Mock Server，三线正式并行 | Week 1~2 |
 | **Day 3** | **Phase 2：相机运动学与异步渲染** | 1. 客户端 $SE(3)$ 刚体相机物理（弹簧阻尼/冲刺 FOV/受击抖动）<br>2. 异步双缓冲/Ring Buffer + 实时性能 HUD（FPS/延迟/缓冲深度）<br>3. 首批自定义 `first_frame` 关卡图与 Prompt 实测 | Week 2 |
 | **Day 4** | **Phase 3A：核心 CG 技术集成** | 1. 相机空间 3D 前景光栅化 + 自定义光照/背景增强 GLSL Shader（具体 CG 算法由线 B 与用户讨论选定）<br>2. 接入异步背景画布、延迟掩盖与空间清晰化模块 | Week 3 |
-| **Day 5** | **Phase 3B：3D 感知与 Bonus 引擎** | 1. （后端 `LingBot-Map 2.0` 已打通，补齐运动门控与开局微运镜加固）<br>2. 前端接入 `map_update` 渲染独立 3D 点云雷达视口 + 容错软碰撞告警 | Week 3 + Bonus |
+| **Day 5** | **Phase 3B：3D 感知与 Bonus 引擎** | 1. 后端确定性 1s 微运镜、3 级 `persistent` 门控与混合碰撞已落地，进入 G4 实测调优<br>2. 前端接入 `map_update` 渲染独立 3D 点云雷达视口 + 容错软碰撞告警 | Week 3 + Bonus |
 | **Day 6** | **Phase 3C：闭环游戏玩法合龙** | 1. 接入 VLM/CLIP 裁判或 LLM Director 动态 Prompt 干预（`composite_input`）<br>2. 完成胜负条件、计分/HP、碰撞扣血、多关卡切换与 `R` 键重置 | Week 3 |
 | **Day 7** | **Phase 4：全链路联调与稳定性压测** | 1. 全系统联调，验证连续游玩 **≥3 分钟不 OOM、不卡死、可控漂移**<br>2. 调优参数（压缩质量、chunk 缓存、旋转限速防漂移） | Week 3~4 |
 | **Day 8** | **Phase 5：Profiling 消融与视频录制** | 1. 运行系统消融实验（分辨率/步数/插帧/KV 窗口/是否开 3D 重建），收集**真实测量表格数据**<br>2. 录制 2~3 分钟 **1.0× 原速无剪辑** 完整游玩视频（含实时 HUD） | Week 4 |

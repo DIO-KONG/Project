@@ -9,10 +9,10 @@ A closed-loop, real-time interactive generative game powered by **`robbyant/ling
 ## Architecture Overview
 
 - **Cloud Inference & 3D Perception (`server/`, Google Colab G4 — RTX PRO 6000 96 GB)**:
-  - `kaarelkaarelson/lingbot-world-v2-realtime` (`sm_120`, FP8 DiT + SageAttention 2.2 + FP16 Chunked VAE, measured `18.36–20.29 FPS` at `832×464`)
-  - Co-located streaming 3D reconstruction (`LingBot-Map 2.0`, `~97 ms/frame`) serving as the system's sole explicit 3D world coordinate frame (voxel-voted point cloud, `pose_map_c2w`, soft collision risk, exploration coverage)
+  - `kaarelkaarelson/lingbot-world-v2-realtime` (`sm_120`, FP8 DiT + SageAttention 2.2 + FP16 Chunked VAE, measured `18.36–20.29 FPS` at `832×464`) with strict `16:9` `first_frame` validation, `1.0 s` deterministic intro calibration sweep, per-latent `pose_c2w` / `ack_event_id`, and idle GPU pause
+  - Co-located streaming 3D reconstruction (`LingBot-Map 2.0`, `~97 ms/frame`) serving as the system's sole explicit 3D world coordinate frame (3-tier `persistent` gating, vectorized multi-frame voxel-voted point cloud, scale-aligned `pose_map_c2w`, world-vertical floor-excluding hybrid collision risk, exploration coverage)
   - Optional lightweight VLM/CLIP referee + dynamic event prompt director
-  - WebSocket + MessagePack streaming server exposed via **Cloudflare Named Tunnel** (`wss://colab.diokong.com/v1/realtime_video/generate`)
+  - WebSocket + MessagePack streaming server (dedicated non-evictable `map_update` queue, `error` feedback) exposed via **Cloudflare Named Tunnel** (`wss://colab.diokong.com/v1/realtime_video/generate`)
 - **Local 60 FPS CG Frontend (`client/`, WebGL2 + Three.js + Vite + TypeScript)**:
   - Asynchronous producer–consumer ring buffer & frame pacer (native `16–20 FPS` neural texture on a 2-triangle full-screen quad, never blocking the 60 Hz render loop)
   - Camera-space 3D rasterized foreground & custom GLSL shaders (reference directions: first-person cockpit/diegetic rig, global frame light/color coupling, 2D homography latency masking, lightweight GLSL spatial upscaling such as AMD CAS — exact algorithms chosen by Member B)
@@ -55,7 +55,7 @@ See [`docs/wenhao/01_COLAB_ENVIRONMENT_SETUP.md`](docs/wenhao/01_COLAB_ENVIRONME
 | `server/` | Cloud world-model inference, 3D reconstruction, and VLM judge backend |
 | `client/` | 60 FPS CG frontend, $SE(3)$ camera kinematics, GLSL shaders, and HUD |
 | `scripts/` | Local `mock_server.py`, SSH tunnel helper, and Colab automation scripts |
-| `assets/first_frames/` | Custom `832×464` level seed images (Unity/UE/Blender/AIGC) and initial prompt definitions |
+| `assets/first_frames/` | Custom strict `16:9` (`832×464` recommended) level seed images and initial prompt definitions |
 | `benchmarks/` | Raw measured latency, FPS, VRAM, and ablation logs |
 | `tests/` | Unit & protocol smoke tests (`./.venv/bin/pytest`) |
 
