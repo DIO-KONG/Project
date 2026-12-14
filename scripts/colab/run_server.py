@@ -1,22 +1,33 @@
 """Launch `server.ws_server` in the background on Colab G4 via `colab exec` (uses 0 SSH slots!).
 
 Workflow (Wenhao only):
-  1. Ensure G4 is bootstrapped (`bootstrap_g4.sh`) and repo synced to `/content/csc4140-project`
-     (or upload `server/` into `/content/csc4140-project/server/`).
-  2. Run via `colab exec` (does NOT consume the single SSH slot):
+  1. Ensure G4 is bootstrapped (`scripts/colab/bootstrap_g4.sh`), which syncs weights,
+     `lingbot-map-v2`, `csc4140-project`, and `cloudflared`.
+  2. Start the backend server via `colab exec` (0 SSH slots):
        ./.venv/bin/colab exec -s csc4140-g4 -f scripts/colab/run_server.py
-  3. Open local port-forward tunnel (consumes the 1 SSH slot):
-       ./scripts/tunnel_g4.sh csc4140-g4 30000
+     Optional env overrides (`--env KEY=VAL`):
+       RECON_BACKEND=lingbot_map2|none     WS_QUALITY=88
+       WS_PRESET=fast|exact                WS_FRAME_NUM=2401
+       WS_DEFAULT_IMAGE=/path/to/img.png   WS_METRICS_OUT=/content/metrics.json
+       USE_RAW_FIRST_FRAME=1               DISABLE_INTRO_SWEEP=1
+       ENABLE_METRIC_DEPTH_ANCHOR=1        NO_PAUSE_WHEN_IDLE=1
+  3. Start Cloudflare Named Tunnel via `colab exec` (0 SSH slots):
+       set -a && source .env && set +a
+       ./.venv/bin/colab exec -s csc4140-g4 --env "CF_TUNNEL_TOKEN=$CF_TUNNEL_TOKEN" -f scripts/colab/start_tunnel.py
+     (Public endpoint: `wss://colab.diokong.com/v1/realtime_video/generate`, `/health`: `https://colab.diokong.com/health`).
   4. Test from local machine:
-       ./.venv/bin/python scripts/test_ws_client.py --frames 120 --out benchmarks/g4_ws_e2e.json
+       ./.venv/bin/python scripts/test_ws_client.py --url wss://colab.diokong.com/v1/realtime_video/generate --frames 120 --out benchmarks/g4_ws_e2e.json
 """
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
+from typing import Any, Mapping
 
 PROJECT_DIR = Path(os.environ.get("CSC4140_PROJECT_DIR", "/content/csc4140-project"))
 LINGBOT_REPO = Path(os.environ.get("LINGBOT_REPO", "/content/lingbot-world-v2-realtime"))
@@ -25,11 +36,86 @@ LOG_PATH = Path("/content/ws_server.log")
 PID_PATH = Path("/content/ws_server.pid")
 PORT = int(os.environ.get("WS_PORT", "30000"))
 
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _env_flag(env: Mapping[str, str], name: str) -> bool:
+    return env.get(name, "").strip().lower() in _TRUTHY
+
+
+def build_server_cmd(
+    env: Mapping[str, str],
+    *,
+    venv_python: Path = VENV_PYTHON,
+    lingbot_repo: Path = LINGBOT_REPO,
+    port: int | None = None,
+) -> tuple[list[str], str]:
+    """Construct the `python -m server.ws_server` CLI invocation from env vars."""
+    target_port = PORT if port is None else port
+    map2_repo = Path(env.get("MAP2_REPO", "/content/lingbot-map-v2"))
+    map2_weights = Path(env.get("MAP2_WEIGHTS", "/content/lingbot-map-v2-weights"))
+    default_recon = "lingbot_map2" if (map2_weights / "model.safetensors").exists() else "none"
+    recon_backend = (env.get("RECON_BACKEND") or default_recon).strip()
+
+    cmd = [
+        str(venv_python),
+        "-m",
+        "server.ws_server",
+        "--backend",
+        "lingbot",
+        "--recon-backend",
+        recon_backend,
+        "--map2-repo",
+        str(map2_repo),
+        "--map2-weights",
+        str(map2_weights),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(target_port),
+        "--quality",
+        env.get("WS_QUALITY", "88").strip() or "88",
+        "--preset",
+        env.get("WS_PRESET", "fast").strip() or "fast",
+        "--frame-num",
+        env.get("WS_FRAME_NUM", "2401").strip() or "2401",
+        "--lingbot-repo",
+        str(lingbot_repo),
+    ]
+
+    default_image = env.get("WS_DEFAULT_IMAGE", "").strip()
+    if default_image:
+        cmd.extend(["--default-image", default_image])
+    metrics_out = env.get("WS_METRICS_OUT", "").strip()
+    if metrics_out:
+        cmd.extend(["--metrics-out", metrics_out])
+
+    if _env_flag(env, "USE_RAW_FIRST_FRAME"):
+        cmd.append("--use-raw-first-frame")
+    if _env_flag(env, "DISABLE_INTRO_SWEEP"):
+        cmd.append("--disable-intro-sweep")
+    if _env_flag(env, "ENABLE_METRIC_DEPTH_ANCHOR"):
+        cmd.append("--enable-metric-depth-anchor")
+    if _env_flag(env, "NO_PAUSE_WHEN_IDLE"):
+        cmd.append("--no-pause-when-idle")
+
+    return cmd, recon_backend
+
 
 def is_port_open(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
         return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def fetch_health(port: int) -> dict[str, Any] | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
 
 
 def stop_existing() -> None:
@@ -74,30 +160,19 @@ def main() -> None:
     env["PATH"] = f"{VENV_PYTHON.parent}:/usr/local/cuda/bin:" + env.get("PATH", "")
     env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(LINGBOT_REPO / ".inductor_cache"))
 
-    map2_weights = Path(os.environ.get("MAP2_WEIGHTS", "/content/lingbot-map-v2-weights"))
-    default_recon = "lingbot_map2" if (map2_weights / "model.safetensors").exists() else "none"
-    recon_backend = os.environ.get("RECON_BACKEND", default_recon)
+    cmd, recon_backend = build_server_cmd(env)
+    map2_repo = Path(env.get("MAP2_REPO", "/content/lingbot-map-v2"))
+    if recon_backend == "lingbot_map2":
+        assert map2_repo.exists(), (
+            f"RECON_BACKEND=lingbot_map2 requested, but {map2_repo} is missing; "
+            "run scripts/colab/bootstrap_g4.sh first."
+        )
 
-    cmd = [
-        str(VENV_PYTHON),
-        "-m",
-        "server.ws_server",
-        "--backend",
-        "lingbot",
-        "--recon-backend",
-        recon_backend,
-        "--map2-weights",
-        str(map2_weights),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(PORT),
-        "--quality",
-        os.environ.get("WS_QUALITY", "88"),
-        "--lingbot-repo",
-        str(LINGBOT_REPO),
-    ]
-    print(f"[run_server] Launching ws_server with recon_backend={recon_backend}")
+    toggled_flags = [f for f in cmd if f.startswith("--") and f not in {
+        "--backend", "--recon-backend", "--map2-repo", "--map2-weights",
+        "--host", "--port", "--quality", "--preset", "--frame-num", "--lingbot-repo",
+    }]
+    print(f"[run_server] Launching ws_server with recon_backend={recon_backend}, flags={toggled_flags}")
     log_file = open(LOG_PATH, "wb")
     proc = subprocess.Popen(
         cmd,
@@ -117,8 +192,16 @@ def main() -> None:
             print(f"[run_server] ERROR: server exited early with code {proc.returncode}")
             print(LOG_PATH.read_text(errors="replace")[-3000:])
             raise SystemExit(1)
-        if is_port_open(PORT):
-            print(f"[run_server] READY: ws://127.0.0.1:{PORT}/v1/realtime_video/generate ({time.monotonic() - t0:.1f}s)")
+        health = fetch_health(PORT)
+        if health is not None or is_port_open(PORT):
+            elapsed = time.monotonic() - t0
+            print(f"[run_server] READY: ws://127.0.0.1:{PORT}/v1/realtime_video/generate ({elapsed:.1f}s)")
+            if health is not None:
+                print(
+                    "[run_server] /health -> "
+                    f"engine={health.get('engine')} recon={health.get('recon_backend')} "
+                    f"warm={health.get('warm')} flags={health.get('flags')}"
+                )
             print("[run_server] Recent log tail:")
             print(LOG_PATH.read_text(errors="replace")[-1200:])
             return

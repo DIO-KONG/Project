@@ -11,6 +11,7 @@
 | [`02_COMPUTE_ACCESSIBILITY_TESTS.md`](./02_COMPUTE_ACCESSIBILITY_TESTS.md) | Phase 0 六步计算资源部署可及性试验（Test 0 ~ Test 5） |
 | [`03_ARCHITECTURE_AND_ORAL_DEFENSE_NOTES.md`](./03_ARCHITECTURE_AND_ORAL_DEFENSE_NOTES.md) | **架构心智模型与 Oral Defense 技术答辩速查**（模型推理链路、CG 范式归类、高频 Q&A） |
 | [`04_GENERATIVE_WORLD_3D_RECON_EXPLORATION.md`](./04_GENERATIVE_WORLD_3D_RECON_EXPLORATION.md) | **生成式世界模型下的 3D 点云重建探究指南**（对比仿真/真实相机、Action-Geometry Slip、`LingBot-Map 2.0` 选型与 `server/recon_3d.py` 蓝图） |
+| [`05_NEXT_STEPS_TODO.md`](./05_NEXT_STEPS_TODO.md) | **Wenhao 非阻塞开发与调优待办清单**（P0 运维自愈/诊断台/G4 消融、P1 团队提速器、P2 加分项与执行顺序） |
 
 ## 关键脚本入口
 - `scripts/colab/probe_hardware.py` — 探测 Colab GPU 型号、`sm_120` 算力与显存

@@ -351,3 +351,128 @@ def test_world_engine_pauses_when_idle_and_wakes_on_init() -> None:
         assert engine.error is None
     finally:
         engine.close(timeout=3.0)
+
+
+def test_ws_server_health_endpoint_and_ws_coexist() -> None:
+    asyncio.run(_run_health_and_ws_coexist())
+
+
+async def _run_health_and_ws_coexist() -> None:
+    import json
+    import urllib.request
+
+    cfg = EngineConfig(
+        backend="dry",
+        width=256,
+        height=144,
+        chunk_size=2,
+        frame_num=81,
+        dry_chunk_seconds=0.02,
+        enable_intro_sweep=False,
+        use_raw_first_frame=True,
+        pause_when_idle=True,
+    )
+    engine = WorldEngine(cfg)
+    engine.build_and_start()
+    srv = RealtimeStreamingServer(engine, max_send_queue=8)
+    srv.attach_loop(asyncio.get_running_loop())
+
+    def _get_health(url: str) -> tuple[int, list[str], dict]:
+        with urllib.request.urlopen(url, timeout=3.0) as resp:
+            ct_headers = resp.headers.get_all("Content-Type") or []
+            return resp.status, ct_headers, json.loads(resp.read().decode("utf-8"))
+
+    async with websockets.serve(
+        srv.handle_client,
+        "127.0.0.1",
+        0,
+        process_request=srv.process_request,
+        max_size=2**23,
+    ) as ws_srv:
+        port = ws_srv.sockets[0].getsockname()[1]
+        for path in ("/health", "/healthz"):
+            status, ct_headers, payload = await asyncio.to_thread(
+                _get_health, f"http://127.0.0.1:{port}{path}"
+            )
+            assert status == 200
+            assert len(ct_headers) == 1 and "application/json" in ct_headers[0]
+            assert payload["status"] == "ok"
+            assert payload["engine"] == "dry"
+            assert payload["warm"] is True
+            assert payload["active_client"] is False
+            assert payload["flags"] == {
+                "enable_intro_sweep": False,
+                "use_raw_first_frame": True,
+                "pause_when_idle": True,
+                "enable_metric_depth_anchor": False,
+                "output_quality": 88,
+            }
+
+        ws_url = f"ws://127.0.0.1:{port}/v1/realtime_video/generate"
+        async with websockets.connect(ws_url, max_size=2**23) as ws:
+            await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": "Health probe"}))
+            ready = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            assert ready["type"] == "ready"
+            status, _ct, payload_active = await asyncio.to_thread(
+                _get_health, f"http://127.0.0.1:{port}/health"
+            )
+            assert status == 200
+            assert payload_active["active_client"] is True
+
+        await asyncio.sleep(0.05)
+        status, _ct, payload_after = await asyncio.to_thread(
+            _get_health, f"http://127.0.0.1:{port}/health"
+        )
+        assert status == 200
+        assert payload_after["active_client"] is False
+
+    engine.close(timeout=5.0)
+
+
+def test_run_server_build_cmd_forwards_env_flags() -> None:
+    from pathlib import Path
+    from scripts.colab.run_server import build_server_cmd
+
+    cmd_default, recon_default = build_server_cmd(
+        {"MAP2_WEIGHTS": "/nonexistent-map2-weights"},
+        venv_python=Path("/tmp/venv/bin/python"),
+        lingbot_repo=Path("/tmp/lingbot"),
+        port=31000,
+    )
+    assert recon_default == "none"
+    assert cmd_default[:4] == ["/tmp/venv/bin/python", "-m", "server.ws_server", "--backend"]
+    assert "--use-raw-first-frame" not in cmd_default
+    assert "--disable-intro-sweep" not in cmd_default
+    assert "--enable-metric-depth-anchor" not in cmd_default
+    assert "--no-pause-when-idle" not in cmd_default
+
+    cmd_custom, recon_custom = build_server_cmd(
+        {
+            "RECON_BACKEND": "lingbot_map2",
+            "USE_RAW_FIRST_FRAME": "1",
+            "DISABLE_INTRO_SWEEP": "true",
+            "ENABLE_METRIC_DEPTH_ANCHOR": "yes",
+            "NO_PAUSE_WHEN_IDLE": "on",
+            "WS_QUALITY": "92",
+            "WS_PRESET": "exact",
+            "WS_FRAME_NUM": "1201",
+            "WS_DEFAULT_IMAGE": "/tmp/a.png",
+            "WS_METRICS_OUT": "/tmp/m.json",
+        },
+        venv_python=Path("/tmp/venv/bin/python"),
+        lingbot_repo=Path("/tmp/lingbot"),
+        port=31000,
+    )
+    assert recon_custom == "lingbot_map2"
+    for flag in (
+        "--use-raw-first-frame",
+        "--disable-intro-sweep",
+        "--enable-metric-depth-anchor",
+        "--no-pause-when-idle",
+    ):
+        assert flag in cmd_custom
+    assert cmd_custom[cmd_custom.index("--quality") + 1] == "92"
+    assert cmd_custom[cmd_custom.index("--preset") + 1] == "exact"
+    assert cmd_custom[cmd_custom.index("--frame-num") + 1] == "1201"
+    assert cmd_custom[cmd_custom.index("--default-image") + 1] == "/tmp/a.png"
+    assert cmd_custom[cmd_custom.index("--metrics-out") + 1] == "/tmp/m.json"
