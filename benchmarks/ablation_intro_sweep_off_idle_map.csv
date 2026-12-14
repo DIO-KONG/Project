@@ -1,0 +1,2 @@
+map_seq,rel_ts_s,phase,chunk_id,points_count,consensus_points,total_voxels,explored_ratio,nearest_obstacle_dist,collision_risk,d_ref,recon_ms,map_tx,map_ty,map_tz
+1,5.2868,idle,8,663,663,1217,0.596,8.0,0.0,0.1143,2704.57,0.006617,-0.000737,0.00956

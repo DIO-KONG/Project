@@ -26,12 +26,12 @@
 ### 3. Colab G4 真机双流复测与论文第 5–6 章消融实验
 > 现有 `benchmarks/*.json` 均早于「8 帧确定性扫掠 / 3 级 `persistent` / 世界垂直混合碰撞 / 独立 `map_q` / 空闲暂停 / `quality=88`」4 轮后端重构，需要重测并生成 [`docs/report/README.md`](../report/README.md) 所需的真实量化数据与图表。
 
-- [ ] **真机全链路回归测试**：验证 `wss://colab.diokong.com/v1/realtime_video/generate` 下的 TTFF、稳态 FPS、带宽、VRAM 峰值、热重置耗时与 `ack_event_id` 端到端闭环。
-- [ ] **A/B 消融 1 — 首帧锚定方式**：`--use-raw-first-frame` 开 vs 关（对比首帧与生成帧对齐度、`d_ref` 稳定性及点云边界贴合度）。
-- [ ] **A/B 消融 2 — 开局运动门控初始化**：默认 `1.0 s` 确定性纯平移扫掠 vs `--disable-intro-sweep` 开局原地静止（用真实 `.ply` 点云与尺度稳定性数据直接论证设计动机）。
-- [ ] **A/B 消融 3 — 编码格式与压缩质量**：WebP `quality`（75 / 88 / 95）与 JPEG 在编码耗时、带宽与画质上的实测折中。
-- [ ] **参数精调**：结合真实 `.ply` 与 `collision_risk` 时序曲线，精调 [`server/recon_3d.py`](../../server/recon_3d.py) 中的几何与平滑阈值（`front_warn_dref`、`torso_height_half_dref`、`persist_min_trans` 等）。
-- [ ] **数据与图表归档**：将原始 JSON/CSV 测量结果持久化至 [`benchmarks/`](../../benchmarks/README.md)（含时间戳与硬件元数据），并生成可供 SIGGRAPH 报告第 5–6 章直接使用的图表。
+- [x] **真机全链路回归测试**：验证 `wss://colab.diokong.com/v1/realtime_video/generate` 下的 TTFF、稳态 FPS、带宽、VRAM 峰值、热重置耗时与 `ack_event_id` 端到端闭环。
+- [x] **A/B 消融 1 — 首帧锚定方式**：`--use-raw-first-frame` 开 vs 关（对比首帧与生成帧对齐度、`d_ref` 稳定性及点云边界贴合度）。
+- [x] **A/B 消融 2 — 开局运动门控初始化**：默认 `1.0 s` 确定性纯平移扫掠 vs `--disable-intro-sweep` 开局原地静止（用真实 `.ply` 点云与尺度稳定性数据直接论证设计动机）。
+- [x] **A/B 消融 3 — 编码格式与压缩质量**：WebP `quality`（75 / 88 / 95）与 JPEG 在编码耗时、带宽与画质上的实测折中。
+- [ ] **参数精调**：结合真实 `.ply` 与 `collision_risk` 时序曲线，精调 [`server/recon_3d.py`](../../server/recon_3d.py) 中的几何与平滑阈值（`front_warn_dref`、`torso_height_half_dref`、`persist_min_trans` 等；待狭窄走廊关卡首帧就位后补充触发碰撞区实测）。
+- [x] **数据与图表归档**：将原始 JSON/CSV 测量结果持久化至 [`benchmarks/`](../../benchmarks/README.md)（含时间戳与硬件元数据），并生成可供 SIGGRAPH 报告第 5–6 章直接使用的消融汇总表（[`g4_v2_ablation_report.md`](../../benchmarks/g4_v2_ablation_report.md)）。
 
 ---
 

@@ -1,0 +1,39 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "scenario": "full_suite",
+  "url": "wss://colab.diokong.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 192,
+  "ttff_ms": 1908.7,
+  "effective_fps": 11.44,
+  "frame_interval_p50_ms": 24.98,
+  "frame_interval_p95_ms": 410.83,
+  "chunk_gen_p50_ms": 831.5,
+  "encode_p50_ms": 9.54,
+  "frame_size_avg_kb": 91.85,
+  "bandwidth_mbps": 8.21,
+  "vram_max_gb": 21.15,
+  "ack_latency_p50_ms": 1551.42,
+  "reset_latency_ms": 7687.74,
+  "last_ack_event_id": 6,
+  "map_updates_received": 4,
+  "map_recon_p50_ms": 1419.48,
+  "last_map_summary": {
+    "chunk_id": 13,
+    "points_count": 2000,
+    "consensus_points": 3044,
+    "total_voxels": 6174,
+    "explored_ratio": 1.0,
+    "nearest_obstacle_dist": 0.935,
+    "collision_risk": 0.0,
+    "d_ref": 0.2056
+  },
+  "ply_points_written": 2000,
+  "exported_artifacts": {
+    "video": "recordings/ablation_raw_first_frame_on/video.mp4",
+    "ply": "recordings/ablation_raw_first_frame_on/pointcloud_final.ply",
+    "frames_csv": "benchmarks/ablation_raw_first_frame_on_full_suite_frames.csv",
+    "map_csv": "benchmarks/ablation_raw_first_frame_on_full_suite_map.csv"
+  },
+  "timestamp_utc": "2026-12-14T10:50:40Z"
+}
