@@ -48,6 +48,45 @@ class MockWorldState:
     start_ts: float = field(default_factory=time.monotonic)
 
 
+def compute_lingbot_output_size(
+    img_w: int,
+    img_h: int,
+    max_area: int = 480 * 832,
+    vae_stride: int = 8,
+    patch: int = 2,
+) -> tuple[int, int]:
+    """Mirror `server.world_engine.compute_lingbot_output_size` latent alignment logic."""
+    ar = img_h / img_w
+    lat_h = round(math.sqrt(max_area * ar) // vae_stride // patch * patch)
+    lat_w = round(math.sqrt(max_area / ar) // vae_stride // patch * patch)
+    return lat_w * vae_stride, lat_h * vae_stride
+
+
+def validate_first_frame_bytes(
+    image_bytes: bytes,
+    *,
+    max_area: int = 480 * 832,
+    expected_size: tuple[int, int] = (832, 464),
+) -> tuple[int, int]:
+    """Verify uploaded first_frame bytes resolve cleanly to strict 16:9 / 832x464."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            w, h = img.size
+    except Exception as exc:
+        raise ValueError(f"Invalid first_frame image bytes: {exc}") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid first_frame dimensions: {w}x{h}")
+    out_w, out_h = compute_lingbot_output_size(w, h, max_area=max_area)
+    ratio = w / h
+    if (out_w, out_h) != expected_size or abs(ratio - (16.0 / 9.0)) > 0.03:
+        raise ValueError(
+            f"first_frame must have a 16:9 aspect ratio resolving to "
+            f"{expected_size[0]}x{expected_size[1]}, got {w}x{h} "
+            f"(ratio={ratio:.4f}, would resolve to {out_w}x{out_h})"
+        )
+    return w, h
+
+
 def build_pose_c2w(state: MockWorldState) -> list[list[float]]:
     """Build 4x4 camera-to-world SE(3) matrix in OpenCV convention (+X right, +Y down, +Z forward)."""
     cy, sy = math.cos(state.yaw), math.sin(state.yaw)
@@ -210,6 +249,22 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                 msg = msgspec.msgpack.decode(raw)
                 mtype = msg.get("type")
                 if mtype == "init":
+                    first_frame = msg.get("first_frame")
+                    if isinstance(first_frame, (bytes, bytearray)) and len(first_frame) > 0:
+                        try:
+                            validate_first_frame_bytes(bytes(first_frame))
+                        except ValueError as exc:
+                            await ws.send(
+                                msgspec.msgpack.encode(
+                                    {
+                                        "type": "error",
+                                        "code": "invalid_first_frame",
+                                        "message": str(exc),
+                                        "server_ts_ms": int(time.time() * 1000),
+                                    }
+                                )
+                            )
+                            continue
                     size = str(msg.get("size", "832x464")).split("x")
                     if len(size) == 2:
                         state.width, state.height = int(size[0]), int(size[1])
@@ -237,30 +292,33 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                     )
                     initialized.set()
                 elif mtype == "event":
-                    if "event_id" in msg and msg["event_id"] is not None:
-                        state.last_event_id = int(msg["event_id"])
-                    kind = msg.get("kind")
-                    payload = msg.get("payload", {})
-                    if kind == "camera_actions":
-                        transitions = payload.get("transitions", [])
-                        if transitions:
-                            state.active_keys = {str(k).upper() for k in transitions[-1].get("actions", [])}
-                    elif kind == "composite_input":
-                        if "prompt" in payload and payload["prompt"]:
-                            state.prompt = str(payload["prompt"])
-                            state.active_event = f"Prompt updated: {state.prompt[:48]}"
-                        if "ability" in payload and payload["ability"] == "radar_pulse":
-                            state.score += 100
-                            state.active_event = "Radar pulse emitted (+100)"
-                        cam = payload.get("camera_actions")
-                        if cam and isinstance(cam, list) and cam[-1]:
-                            state.active_keys = {str(k).upper() for k in cam[-1]}
-                    elif kind == "se3_pose":
-                        poses = payload.get("poses_c2w")
-                        if poses and len(poses) > 0:
-                            last = poses[-1]
-                            state.x = float(last[0][3])
-                            state.z = float(last[2][3])
+                    try:
+                        if "event_id" in msg and msg["event_id"] is not None:
+                            state.last_event_id = int(msg["event_id"])
+                        kind = msg.get("kind")
+                        payload = msg.get("payload", {})
+                        if kind == "camera_actions":
+                            transitions = payload.get("transitions", [])
+                            if transitions:
+                                state.active_keys = {str(k).upper() for k in transitions[-1].get("actions", [])}
+                        elif kind == "composite_input":
+                            if "prompt" in payload and payload["prompt"]:
+                                state.prompt = str(payload["prompt"])
+                                state.active_event = f"Prompt updated: {state.prompt[:48]}"
+                            if "ability" in payload and payload["ability"] == "radar_pulse":
+                                state.score += 100
+                                state.active_event = "Radar pulse emitted (+100)"
+                            cam = payload.get("camera_actions")
+                            if cam and isinstance(cam, list) and cam[-1]:
+                                state.active_keys = {str(k).upper() for k in cam[-1]}
+                        elif kind == "se3_pose":
+                            poses = payload.get("poses_c2w")
+                            if poses and len(poses) > 0:
+                                last = poses[-1]
+                                state.x = float(last[0][3])
+                                state.z = float(last[2][3])
+                    except (ValueError, TypeError, IndexError, KeyError):
+                        pass
                 elif mtype == "reset":
                     state.x = state.z = state.yaw = state.pitch = 0.0
                     state.hp = 100

@@ -1,11 +1,23 @@
 """Unit tests for scripts/mock_server.py protocol helpers (docs/protocol.md v0.2)."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import io
 import sys
 from pathlib import Path
 
+import msgspec.msgpack
 import numpy as np
+import pytest
+from PIL import Image
+import websockets
+
+
+def _encode_png(w: int, h: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), (40, 80, 120)).save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _load_mock_server():
@@ -47,3 +59,70 @@ def test_render_and_map_payloads() -> None:
     assert 0.0 <= map_msg["collision_risk"] <= 1.0
     assert 0.0 <= map_msg["explored_ratio"] <= 1.0
     assert map_msg["consensus_points"] == 512
+
+
+def test_validate_first_frame_bytes_enforces_16_9() -> None:
+    ms = _load_mock_server()
+    assert ms.validate_first_frame_bytes(_encode_png(832, 464)) == (832, 464)
+    assert ms.validate_first_frame_bytes(_encode_png(1920, 1080)) == (1920, 1080)
+    for bad_w, bad_h in [(832, 480), (640, 480)]:
+        with pytest.raises(ValueError, match="16:9"):
+            ms.validate_first_frame_bytes(_encode_png(bad_w, bad_h))
+    with pytest.raises(ValueError):
+        ms.validate_first_frame_bytes(b"not-an-image")
+
+
+def test_mock_server_ws_rejects_non_16_9_and_recovers() -> None:
+    ms = _load_mock_server()
+
+    async def _run() -> None:
+        async with websockets.serve(lambda ws: ms.handle_client(ws, 16), "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            async with websockets.connect(f"ws://127.0.0.1:{port}/v1/realtime_video/generate") as ws:
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "init",
+                            "prompt": "bad ratio test",
+                            "first_frame": _encode_png(832, 480),
+                        }
+                    )
+                )
+                err = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert err["type"] == "error"
+                assert err["code"] == "invalid_first_frame"
+
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "init",
+                            "prompt": "valid 16:9 recovery test",
+                            "first_frame": _encode_png(832, 464),
+                        }
+                    )
+                )
+                ready = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert ready["type"] == "ready"
+                assert ready["width"] == 832
+                assert ready["height"] == 464
+
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "event",
+                            "kind": "camera_actions",
+                            "event_id": 7,
+                            "payload": {"transitions": [{"actions": ["W"]}]},
+                        }
+                    )
+                )
+
+                saw_frame = False
+                for _ in range(16):
+                    msg = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    if msg.get("type") == "frame" and msg.get("ack_event_id") == 7:
+                        saw_frame = True
+                        break
+                assert saw_frame
+
+    asyncio.run(_run())
