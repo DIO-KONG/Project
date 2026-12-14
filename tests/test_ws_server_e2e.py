@@ -549,15 +549,15 @@ def test_causal_zero_tail_vae_fastpath_exact_and_fallback() -> None:
     def _np_cat(tensors: list[np.ndarray], dim: int = 1) -> np.ndarray:
         return np.concatenate(tensors, axis=dim)
 
-    # 1. Exact fast-path for zero-padded tail: 1201 frames only runs prefix=65, produces all 301 latents
+    # 1. Exact fast-path for zero-padded tail: 1201 frames only runs prefix=81, produces all 301 latents
     pipe = _FakePipe(converged=True)
-    assert install_causal_zero_tail_vae_fastpath(pipe, prefix_iters=16, tol=1e-3, cat_fn=_np_cat) is True
+    assert install_causal_zero_tail_vae_fastpath(pipe, prefix_iters=20, mean_tol=1e-3, max_tol=5e-2, cat_fn=_np_cat) is True
     assert install_causal_zero_tail_vae_fastpath(pipe) is False  # idempotent
 
     u_zero = np.zeros((3, 1201, 8, 8), dtype=np.float32)
     u_zero[:, 0] = 0.75
     res_fast = pipe.vae.encode([u_zero])[0]
-    assert pipe.vae.calls == [65]
+    assert pipe.vae.calls == [81]
     assert res_fast.shape == (4, 301, 2, 2)
     assert np.allclose(res_fast[:, 0], 3.0)
     assert np.allclose(res_fast[:, 2:], 0.0)
@@ -571,7 +571,7 @@ def test_causal_zero_tail_vae_fastpath_exact_and_fallback() -> None:
 
     # 3. Non-converged prefix falls back transparently to full encode
     pipe_div = _FakePipe(converged=False)
-    assert install_causal_zero_tail_vae_fastpath(pipe_div, prefix_iters=16, tol=1e-3, cat_fn=_np_cat) is True
+    assert install_causal_zero_tail_vae_fastpath(pipe_div, prefix_iters=20, mean_tol=1e-3, max_tol=5e-2, cat_fn=_np_cat) is True
     res_div = pipe_div.vae.encode([u_zero])[0]
-    assert pipe_div.vae.calls == [65, 1201]
+    assert pipe_div.vae.calls == [81, 1201]
     assert res_div.shape == (4, 301, 2, 2)

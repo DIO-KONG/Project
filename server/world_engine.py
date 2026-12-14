@@ -150,18 +150,20 @@ def validate_first_frame_bytes(
 def install_causal_zero_tail_vae_fastpath(
     pipe: Any,
     *,
-    prefix_iters: int = 16,
-    tol: float = 1e-3,
+    prefix_iters: int = 20,
+    mean_tol: float = 1e-3,
+    max_tol: float = 5e-2,
     cat_fn: Any = None,
 ) -> bool:
     """Wrap `pipe.vae.encode` with an exact causal fixed-point fast-path for I2V zero-padded tails.
 
     Upstream `lingbot_world.py` builds `[img, zeros(F - 1)]` (shape `[3, F, H, W]`) and runs
     `Wan2_1_VAE.encode` chunk-by-chunk (`1 + (F - 1) // 4` iterations). Because `Encoder3d` is
-    strictly causal (`CACHE_T = 2`), once the zero-padded temporal tail reaches steady state,
-    subsequent latent slices are identical. We encode only `1 + 4 * prefix_iters` frames (`65`),
-    verify fixed-point convergence `max|mu[-1] - mu[-2]| <= tol`, and tile the tail latent;
-    otherwise we transparently fall back to full `orig_encode`.
+    strictly causal (`CACHE_T = 2`), once the zero-padded temporal tail reaches steady state
+    (~20 iterations, where `mean_diff ~ 2e-4` and `max_diff` hits the `bf16` 1-ULP floor
+    `~3.1e-2`), subsequent latent slices are identical. We encode only `1 + 4 * prefix_iters`
+    frames (`81`), verify convergence (`mean_diff <= mean_tol` and `max_diff <= max_tol`), and
+    tile the tail latent; otherwise we transparently fall back to full `orig_encode`.
     """
     vae = getattr(pipe, "vae", None)
     orig_encode = getattr(vae, "encode", None) if vae is not None else None
@@ -190,8 +192,9 @@ def install_causal_zero_tail_vae_fastpath(
                 mu_prefix = orig_encode([u[:, :prefix_t]])[0]
                 delta = mu_prefix[:, -1] - mu_prefix[:, -2]
                 abs_delta = delta.abs() if hasattr(delta, "abs") else np.abs(delta)
-                diff = float(abs_delta.max().item())
-                if diff <= tol and mu_prefix.shape[1] >= 2:
+                mean_diff = float(abs_delta.mean().item())
+                max_diff = float(abs_delta.max().item())
+                if mean_diff <= mean_tol and max_diff <= max_tol and mu_prefix.shape[1] >= 2:
                     total_iters = 1 + (shape[1] - 1) // 4
                     rem = total_iters - mu_prefix.shape[1]
                     last_slice = mu_prefix[:, -1:]
@@ -203,19 +206,20 @@ def install_causal_zero_tail_vae_fastpath(
                     if hasattr(out, "contiguous"):
                         out = out.contiguous()
                     log.info(
-                        "Causal zero-tail VAE fast-path: T=%d -> prefix=%d (%d iters) in %.1f ms (conv_diff=%.2e)",
+                        "Causal zero-tail VAE fast-path: T=%d -> prefix=%d (%d iters) in %.1f ms (mean_diff=%.2e, max_diff=%.2e)",
                         shape[1],
                         prefix_t,
                         mu_prefix.shape[1],
                         (time.perf_counter() - t0) * 1000.0,
-                        diff,
+                        mean_diff,
+                        max_diff,
                     )
                     results.append(out)
                     continue
                 log.warning(
-                    "Causal zero-tail VAE fast-path fell back to full encode (diff=%.3e > tol=%.3e)",
-                    diff,
-                    tol,
+                    "Causal zero-tail VAE fast-path fell back to full encode (mean_diff=%.3e, max_diff=%.3e)",
+                    mean_diff,
+                    max_diff,
                 )
             results.append(orig_encode([u])[0])
         return results
