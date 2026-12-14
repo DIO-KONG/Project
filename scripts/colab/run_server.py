@@ -78,7 +78,7 @@ def build_server_cmd(
         "--preset",
         env.get("WS_PRESET", "fast").strip() or "fast",
         "--frame-num",
-        env.get("WS_FRAME_NUM", "2401").strip() or "2401",
+        env.get("WS_FRAME_NUM", "1201").strip() or "1201",
         "--lingbot-repo",
         str(lingbot_repo),
     ]

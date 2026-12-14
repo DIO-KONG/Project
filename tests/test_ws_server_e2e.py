@@ -517,3 +517,61 @@ def test_recon_warm_flag_and_idle_wake_resets_chunk_gen_ms() -> None:
     finally:
         recon.close(timeout=3.0)
         engine.close(timeout=3.0)
+
+
+def test_causal_zero_tail_vae_fastpath_exact_and_fallback() -> None:
+    from server.world_engine import install_causal_zero_tail_vae_fastpath
+
+    class _FakeVAE:
+        def __init__(self, converged: bool = True) -> None:
+            self.calls: list[int] = []
+            self.converged = converged
+
+        def encode(self, videos: list[np.ndarray]) -> list[np.ndarray]:
+            out = []
+            for u in videos:
+                t = u.shape[1]
+                self.calls.append(t)
+                iters = 1 + (t - 1) // 4
+                lat = np.zeros((4, iters, 2, 2), dtype=np.float32)
+                lat[:, 0] = 3.0
+                if iters > 1:
+                    lat[:, 1] = 1.5
+                if not self.converged and iters >= 2:
+                    lat[:, -1] = 5.0
+                out.append(lat)
+            return out
+
+    class _FakePipe:
+        def __init__(self, converged: bool = True) -> None:
+            self.vae = _FakeVAE(converged=converged)
+
+    def _np_cat(tensors: list[np.ndarray], dim: int = 1) -> np.ndarray:
+        return np.concatenate(tensors, axis=dim)
+
+    # 1. Exact fast-path for zero-padded tail: 1201 frames only runs prefix=65, produces all 301 latents
+    pipe = _FakePipe(converged=True)
+    assert install_causal_zero_tail_vae_fastpath(pipe, prefix_iters=16, tol=1e-3, cat_fn=_np_cat) is True
+    assert install_causal_zero_tail_vae_fastpath(pipe) is False  # idempotent
+
+    u_zero = np.zeros((3, 1201, 8, 8), dtype=np.float32)
+    u_zero[:, 0] = 0.75
+    res_fast = pipe.vae.encode([u_zero])[0]
+    assert pipe.vae.calls == [65]
+    assert res_fast.shape == (4, 301, 2, 2)
+    assert np.allclose(res_fast[:, 0], 3.0)
+    assert np.allclose(res_fast[:, 2:], 0.0)
+
+    # 2. Non-zero tail falls back transparently to full encode
+    u_nz = np.zeros((3, 1201, 8, 8), dtype=np.float32)
+    u_nz[:, 10] = 0.25
+    res_nz = pipe.vae.encode([u_nz])[0]
+    assert pipe.vae.calls[-1] == 1201
+    assert res_nz.shape == (4, 301, 2, 2)
+
+    # 3. Non-converged prefix falls back transparently to full encode
+    pipe_div = _FakePipe(converged=False)
+    assert install_causal_zero_tail_vae_fastpath(pipe_div, prefix_iters=16, tol=1e-3, cat_fn=_np_cat) is True
+    res_div = pipe_div.vae.encode([u_zero])[0]
+    assert pipe_div.vae.calls == [65, 1201]
+    assert res_div.shape == (4, 301, 2, 2)

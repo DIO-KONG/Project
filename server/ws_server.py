@@ -459,7 +459,7 @@ def main() -> None:
     parser.add_argument("--action-path", default="")
     parser.add_argument("--default-image", default="")
     parser.add_argument("--preset", choices=["fast", "exact"], default="fast")
-    parser.add_argument("--frame-num", type=int, default=2401)
+    parser.add_argument("--frame-num", type=int, default=1201)
     parser.add_argument("--quality", type=int, default=88)
     parser.add_argument("--dry-chunk-seconds", type=float, default=0.25)
     parser.add_argument("--disable-intro-sweep", action="store_true")
