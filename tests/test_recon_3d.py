@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from types import SimpleNamespace
 
 import msgspec.msgpack
@@ -29,12 +30,16 @@ def test_temporal_voxel_map_auto_scale_consensus_and_collision() -> None:
     assert vmap.d_ref is not None and abs(vmap.d_ref - 0.5) < 1e-3
     assert near1 > 0.8 and risk1 == 0.0
 
-    # Frame 2: confirm same solid geometry -> voxels hit >= 2; add close obstacle in center cone
+    # Frame 2: single-frame close obstacle flicker (1 frame < confirm=2, view_hits=1) is ignored
     depth2 = depth1.copy()
-    depth2[H // 2 : H // 2 + 12, W // 2 - 6 : W // 2 + 6] = 0.08  # 0.16 * d_ref -> high collision risk!
+    depth2[H // 2 : H // 2 + 12, W // 2 - 6 : W // 2 + 6] = 0.08  # 0.16 * d_ref
     near2, risk2 = vmap.integrate(depth2, conf1, rgb, K, T)
-    assert near2 < 0.25
-    assert risk2 > 0.4
+    assert risk2 == 0.0
+
+    # Frame 3: repeated observation confirms close obstacle (view_hits=2 & streak=2)
+    near3, risk3 = vmap.integrate(depth2, conf1, rgb, K, T)
+    assert near3 < 0.25
+    assert risk3 > 0.4
 
     xyz, cols, explored, consensus_n = vmap.snapshot()
     assert consensus_n > 0
@@ -261,3 +266,181 @@ def test_metric_depth_anchor_switch_scales_points_and_pose() -> None:
     # Disabled: normalized by 1/d_ref = 1/0.8 = 1.25 -> pose z = 0.2 * 1.25 = 0.25
     pkt_norm = _run_with_flag(False)
     assert abs(pkt_norm.pose_map_c2w[2][3] - 0.25) < 1e-3
+
+
+def test_same_frame_multiple_pixels_cannot_bypass_min_hits() -> None:
+    vmap = TemporalVoxelMap(conf_threshold=1.5, min_hits=2, pixel_stride=1, voxel_size_ratio=0.5)
+    H, W = 16, 16
+    K = np.array([[64.0, 0.0, W / 2.0], [0.0, 64.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rgb = np.full((H, W, 3), 200, dtype=np.uint8)
+    depth = np.full((H, W), 1.0, dtype=np.float32)
+    conf = np.full((H, W), 2.5, dtype=np.float32)
+    T = np.eye(4, dtype=np.float32)
+
+    vmap.integrate(depth, conf, rgb, K, T)
+    assert len(vmap._voxels) > 0
+    assert all(acc[0] == 1.0 for acc in vmap._voxels.values())
+    assert any(acc[1] > 1.0 for acc in vmap._voxels.values())
+
+    # Second frame brings true multi-frame view_hits to 2.0
+    vmap.integrate(depth, conf, rgb, K, T)
+    assert any(acc[0] == 2.0 for acc in vmap._voxels.values())
+    _, _, _, consensus_n = vmap.snapshot()
+    assert consensus_n > 0
+
+
+def test_collision_ground_pitch_exclusion_near_clip_and_sky_recovery() -> None:
+    H, W = 32, 32
+    K = np.array([[50.0, 0.0, W / 2.0], [0.0, 50.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rgb = np.full((H, W, 3), 128, dtype=np.uint8)
+    vmap = TemporalVoxelMap(conf_threshold=1.5, min_hits=2, pixel_stride=2)
+    vmap.calibrate_from_prefix([np.full((H, W), 1.0, dtype=np.float32)], [np.full((H, W), 2.5, dtype=np.float32)])
+
+    # Pitch camera 60 deg downward toward ground at d=0.28 (< front_warn=0.32):
+    # world-vertical offset dy_w > 0.18 excludes the floor -> risk stays 0.0!
+    rad = math.radians(-60.0)
+    T_pitch = np.eye(4, dtype=np.float32)
+    T_pitch[:3, :3] = np.array(
+        [[1.0, 0.0, 0.0], [0.0, math.cos(rad), -math.sin(rad)], [0.0, math.sin(rad), math.cos(rad)]],
+        dtype=np.float32,
+    )
+    floor_depth = np.full((H, W), 0.28, dtype=np.float32)
+    solid_conf = np.full((H, W), 2.5, dtype=np.float32)
+    for _ in range(3):
+        _, risk_floor = vmap.integrate(floor_depth, solid_conf, rgb, K, T_pitch)
+    assert risk_floor == 0.0
+
+    # Face-plant into wall closer than d_min=0.12 for 2 consecutive frames -> near_clip triggers!
+    T_level = np.eye(4, dtype=np.float32)
+    near_clip_depth = np.full((H, W), 0.04, dtype=np.float32)
+    vmap.integrate(near_clip_depth, solid_conf, rgb, K, T_level)
+    near_wall, risk_wall = vmap.integrate(near_clip_depth, solid_conf, rgb, K, T_level)
+    assert near_wall < 0.12
+    assert risk_wall > 0.5
+
+    # Turn 180 deg away to pure open sky (conf=1.0) -> risk smoothly decays to ~0 and dist recovers
+    T_away = np.eye(4, dtype=np.float32)
+    T_away[:3, :3] = np.diag([-1.0, 1.0, -1.0])
+    sky_depth = np.full((H, W), 5.0, dtype=np.float32)
+    sky_conf = np.full((H, W), 1.0, dtype=np.float32)
+    near_sky, risk_sky = 0.0, 1.0
+    for _ in range(12):
+        near_sky, risk_sky = vmap.query_only(sky_depth, sky_conf, K, T_away)
+    assert near_sky == 8.0
+    assert risk_sky < 0.05
+
+
+def test_collision_360_body_envelope_for_strafe_and_reverse() -> None:
+    H, W = 32, 32
+    K = np.array([[40.0, 0.0, W / 2.0], [0.0, 40.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rgb = np.full((H, W, 3), 160, dtype=np.uint8)
+    vmap = TemporalVoxelMap(conf_threshold=1.5, min_hits=2, pixel_stride=2)
+    vmap.calibrate_from_prefix([np.full((H, W), 1.0, dtype=np.float32)], [np.full((H, W), 2.5, dtype=np.float32)])
+
+    # Map a solid vertical wall at z = 0.5 for 2 frames while facing +Z
+    T_fwd = np.eye(4, dtype=np.float32)
+    wall_depth = np.full((H, W), 0.5, dtype=np.float32)
+    wall_conf = np.where(np.abs(np.arange(H)[:, None] - H / 2) <= 4, 2.5, 1.0).astype(np.float32)
+    wall_conf = np.broadcast_to(wall_conf, (H, W)).copy()
+    vmap.integrate(wall_depth, wall_conf, rgb, K, T_fwd)
+    vmap.integrate(wall_depth, wall_conf, rgb, K, T_fwd)
+
+    # Rotate 180 deg (-Z) and back up to z=0.40 (0.10*d_ref away from wall BEHIND camera);
+    # current image shows only open sky, so only the 360-deg voxel body envelope detects the obstacle!
+    T_back = np.eye(4, dtype=np.float32)
+    T_back[:3, :3] = np.diag([-1.0, 1.0, -1.0])
+    T_back[2, 3] = 0.40
+    sky_depth = np.full((H, W), 5.0, dtype=np.float32)
+    sky_conf = np.full((H, W), 1.0, dtype=np.float32)
+    near_rev, risk_rev = vmap.query_only(sky_depth, sky_conf, K, T_back)
+    assert near_rev <= 0.15
+    assert risk_rev > 0.4
+
+
+def test_steady_state_three_tier_persistent_gating() -> None:
+    H, W = 16, 16
+    K = np.array([[16.0, 0.0, W / 2.0], [0.0, 16.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    class _GatedFakeStream:
+        def __init__(self) -> None:
+            self.calls: list[bool] = []
+
+        def online(self, rgb_u8: np.ndarray, persistent: bool = True):
+            self.calls.append(persistent)
+            n = 2 if len(self.calls) == 2 else 1
+            if len(self.calls) < 2:
+                return None
+            return {
+                "poses_c2w": [np.eye(4, dtype=np.float32) for _ in range(n)],
+                "intrinsics": [K for _ in range(n)],
+                "depth": np.full((n, H, W, 1), 1.0, dtype=np.float32),
+                "depth_conf": np.full((n, H, W), 2.5, dtype=np.float32),
+            }
+
+        def close(self) -> None:
+            pass
+
+    recon = StreamingRecon3D(ReconConfig(backend="dry", emit_min_interval_s=0.0))
+    stream = _GatedFakeStream()
+    recon._model = SimpleNamespace(config=SimpleNamespace(scale_frames=2), create_stream=lambda: _GatedFakeStream())
+    recon._stream = stream
+    rgb = np.full((H, W, 3), 100, dtype=np.uint8)
+    pose0 = np.eye(4, dtype=np.float32)
+
+    # Prefix (2 frames -> both persistent)
+    recon._process_map2(0, rgb, pose_cmd=pose0)
+    recon._process_map2(0, rgb, pose_cmd=pose0)
+    assert stream.calls == [True, True]
+    assert recon._persistent_in_rollout == 2
+
+    # Tier 3: identical static pose -> skipped completely, stream.online NOT called
+    recon._process_map2(1, rgb, pose_cmd=pose0)
+    assert recon.skipped_static_frames == 1
+    assert len(stream.calls) == 2
+
+    # Tier 2: small 5 deg yaw -> persistent=False query only, persistent count unchanged
+    yaw5 = math.radians(5.0)
+    pose_yaw = np.eye(4, dtype=np.float32)
+    pose_yaw[:3, :3] = np.array(
+        [[math.cos(yaw5), 0.0, math.sin(yaw5)], [0.0, 1.0, 0.0], [-math.sin(yaw5), 0.0, math.cos(yaw5)]],
+        dtype=np.float32,
+    )
+    recon._process_map2(2, rgb, pose_cmd=pose_yaw)
+    assert stream.calls == [True, True, False]
+    assert recon.query_only_frames == 1
+    assert recon._persistent_in_rollout == 2
+
+    # Tier 1: translation 0.5 (>= 0.35) -> persistent=True
+    pose_move = np.eye(4, dtype=np.float32)
+    pose_move[2, 3] = 0.5
+    recon._process_map2(3, rgb, pose_cmd=pose_move)
+    assert stream.calls == [True, True, False, True]
+    assert recon._persistent_in_rollout == 3
+
+
+def test_snapshot_near_first_downsampling() -> None:
+    vmap = TemporalVoxelMap(
+        min_hits=1,
+        max_stream_points=100,
+        near_stream_radius_dref=2.5,
+        near_stream_fraction=0.5,
+    )
+    vmap.d_ref = 1.0
+    vmap.output_scale = 1.0
+    vmap._last_pose_map = np.eye(4, dtype=np.float32)
+
+    # 50 near voxels (z in [0.5, 1.48] <= 2.5) + 300 far voxels (z in [5.0, 20.0])
+    for i in range(50):
+        z = 0.5 + i * 0.02
+        vmap._voxels[(0, 0, i)] = [2.0, 2.0, 0.0, 0.0, z * 2.0, 200.0, 100.0, 50.0, 1.0]
+    for i in range(300):
+        z = 5.0 + i * 0.05
+        vmap._voxels[(0, 1, 100 + i)] = [2.0, 2.0, 0.0, 0.0, z * 2.0, 50.0, 100.0, 200.0, 1.0]
+
+    xyz, _, _, consensus_n = vmap.snapshot()
+    assert consensus_n == 350
+    assert len(xyz) == 100
+    near_in_out = [p for p in xyz if p[2] <= 2.5]
+    far_in_out = [p for p in xyz if p[2] > 2.5]
+    assert len(near_in_out) == 50
+    assert len(far_in_out) == 50
