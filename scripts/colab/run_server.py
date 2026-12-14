@@ -37,12 +37,28 @@ def stop_existing() -> None:
         try:
             old_pid = int(PID_PATH.read_text().strip())
             os.kill(old_pid, 15)
-            time.sleep(1.5)
+            t_wait = time.monotonic()
+            while time.monotonic() - t_wait < 8.0:
+                try:
+                    os.kill(old_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.25)
+            else:
+                print(f"[run_server] PID {old_pid} did not exit on SIGTERM; sending SIGKILL")
+                try:
+                    os.kill(old_pid, 9)
+                    time.sleep(1.0)
+                except ProcessLookupError:
+                    pass
             print(f"[run_server] Stopped previous server PID {old_pid}")
         except ProcessLookupError:
             pass
         except Exception as exc:
             print(f"[run_server] Note stopping old PID: {exc}")
+    t_port = time.monotonic()
+    while is_port_open(PORT) and time.monotonic() - t_port < 3.0:
+        time.sleep(0.2)
 
 
 def main() -> None:
@@ -76,6 +92,8 @@ def main() -> None:
         "127.0.0.1",
         "--port",
         str(PORT),
+        "--quality",
+        os.environ.get("WS_QUALITY", "88"),
         "--lingbot-repo",
         str(LINGBOT_REPO),
     ]

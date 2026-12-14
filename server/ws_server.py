@@ -1,8 +1,8 @@
-"""Real-time WebSocket + MessagePack streaming server implementing docs/protocol.md (v0.1).
+"""Real-time WebSocket + MessagePack streaming server implementing docs/protocol.md (v0.2).
 
 Runs on Colab G4 (wrapping `lingbot-world-v2-realtime`) or locally with `--backend dry`.
-Clients connect over SSH tunnel (`./scripts/tunnel_g4.sh`) to:
-    ws://127.0.0.1:30000/v1/realtime_video/generate
+Live traffic uses Cloudflare Named Tunnel (`scripts/colab/start_tunnel.py` -> `wss://colab.diokong.com/v1/realtime_video/generate`);
+local/SSH debug uses `ws://127.0.0.1:30000/v1/realtime_video/generate`.
 
 Usage (Colab G4):
     python -m server.ws_server --backend lingbot --host 127.0.0.1 --port 30000
@@ -68,7 +68,9 @@ class RealtimeStreamingServer:
         self.recon = recon
         self.max_send_queue = max_send_queue
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._active_queue: asyncio.Queue[bytes] | None = None
+        self._active_frame_queue: asyncio.Queue[bytes] | None = None
+        self._active_map_queue: asyncio.Queue[bytes] | None = None
+        self._active_send_wake: asyncio.Event | None = None
         self._active_ws: Any = None
         self._dropped_ws_frames = 0
         self.engine.register_frame_callback(self._on_engine_frame)
@@ -83,8 +85,9 @@ class RealtimeStreamingServer:
     def _on_engine_frame(self, pkt: EncodedFramePacket) -> None:
         """Called from WorldEngine's host thread; enqueues MessagePack bytes without blocking GPU."""
         loop = self._loop
-        q = self._active_queue
-        if loop is None or q is None or loop.is_closed():
+        fq = self._active_frame_queue
+        wake = self._active_send_wake
+        if loop is None or fq is None or wake is None or loop.is_closed():
             return
         payload = msgspec.msgpack.encode(
             {
@@ -95,6 +98,7 @@ class RealtimeStreamingServer:
                 "format": pkt.fmt,
                 "image_bytes": pkt.image_bytes,
                 "pose_c2w": pkt.pose_c2w,
+                "ack_event_id": pkt.ack_event_id,
                 "telemetry": {
                     "chunk_gen_ms": pkt.chunk_gen_ms,
                     "encode_ms": pkt.encode_ms,
@@ -103,13 +107,14 @@ class RealtimeStreamingServer:
                 },
             }
         )
-        loop.call_soon_threadsafe(self._enqueue_drop_oldest, q, payload)
+        loop.call_soon_threadsafe(self._enqueue_drop_oldest, fq, payload, wake, True)
 
     def _on_map_update(self, pkt: MapUpdatePacket) -> None:
         """Called from StreamingRecon3D worker thread; enqueues MessagePack `map_update`."""
         loop = self._loop
-        q = self._active_queue
-        if loop is None or q is None or loop.is_closed():
+        mq = self._active_map_queue
+        wake = self._active_send_wake
+        if loop is None or mq is None or wake is None or loop.is_closed():
             return
         payload = msgspec.msgpack.encode(
             {
@@ -128,19 +133,28 @@ class RealtimeStreamingServer:
                 "server_ts_ms": pkt.server_ts_ms,
             }
         )
-        loop.call_soon_threadsafe(self._enqueue_drop_oldest, q, payload)
+        loop.call_soon_threadsafe(self._enqueue_drop_oldest, mq, payload, wake, False)
 
-    def _enqueue_drop_oldest(self, q: asyncio.Queue[bytes], payload: bytes) -> None:
+    def _enqueue_drop_oldest(
+        self,
+        q: asyncio.Queue[bytes],
+        payload: bytes,
+        wake: asyncio.Event,
+        count_drop: bool = True,
+    ) -> None:
         if q.full():
             try:
                 q.get_nowait()
-                self._dropped_ws_frames += 1
+                if count_drop:
+                    self._dropped_ws_frames += 1
             except asyncio.QueueEmpty:
                 pass
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
-            self._dropped_ws_frames += 1
+            if count_drop:
+                self._dropped_ws_frames += 1
+        wake.set()
 
     async def handle_client(self, ws: Any) -> None:
         # Single active player session: immediately detach any stale connection without blocking
@@ -149,9 +163,13 @@ class RealtimeStreamingServer:
             log.info("Replacing previous active WebSocket client")
             asyncio.create_task(self._close_quietly(prev_ws))
 
-        send_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=self.max_send_queue)
+        frame_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=self.max_send_queue)
+        map_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1)
+        send_wake = asyncio.Event()
         self._active_ws = ws
-        self._active_queue = send_q
+        self._active_frame_queue = frame_q
+        self._active_map_queue = map_q
+        self._active_send_wake = send_wake
         initialized = asyncio.Event()
         stop_event = asyncio.Event()
 
@@ -231,9 +249,13 @@ class RealtimeStreamingServer:
                             }
                         )
                         await ws.send(ready_msg)
+                        self.engine.set_client_active(True)
                         initialized.set()
                     elif mtype == "event":
-                        self._handle_event(msg)
+                        try:
+                            self._handle_event(msg)
+                        except (ValueError, TypeError, np.linalg.LinAlgError) as exc:
+                            log.warning("Ignored malformed client event: %s", exc)
                     elif mtype == "reset":
                         self.engine.reset_level()
             except websockets.ConnectionClosed:
@@ -243,13 +265,25 @@ class RealtimeStreamingServer:
             finally:
                 stop_event.set()
                 initialized.set()
+                send_wake.set()
 
         async def send_loop() -> None:
             await initialized.wait()
             while not stop_event.is_set():
+                send_wake.clear()
+                data: bytes | None = None
                 try:
-                    data = await asyncio.wait_for(send_q.get(), timeout=0.25)
-                except asyncio.TimeoutError:
+                    data = map_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    try:
+                        data = frame_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                if data is None:
+                    try:
+                        await asyncio.wait_for(send_wake.wait(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 try:
                     await ws.send(data)
@@ -261,7 +295,10 @@ class RealtimeStreamingServer:
         finally:
             if self._active_ws is ws:
                 self._active_ws = None
-                self._active_queue = None
+                self._active_frame_queue = None
+                self._active_map_queue = None
+                self._active_send_wake = None
+                self.engine.set_client_active(False)
 
     @staticmethod
     async def _close_quietly(ws: Any) -> None:
@@ -363,11 +400,12 @@ def main() -> None:
     parser.add_argument("--default-image", default="")
     parser.add_argument("--preset", choices=["fast", "exact"], default="fast")
     parser.add_argument("--frame-num", type=int, default=2401)
-    parser.add_argument("--quality", type=int, default=75)
+    parser.add_argument("--quality", type=int, default=88)
     parser.add_argument("--dry-chunk-seconds", type=float, default=0.25)
     parser.add_argument("--disable-intro-sweep", action="store_true")
     parser.add_argument("--use-raw-first-frame", action="store_true")
     parser.add_argument("--enable-metric-depth-anchor", action="store_true")
+    parser.add_argument("--no-pause-when-idle", action="store_true")
     parser.add_argument("--metrics-out", default=None)
     args = parser.parse_args()
 
@@ -385,6 +423,7 @@ def main() -> None:
         dry_chunk_seconds=args.dry_chunk_seconds,
         enable_intro_sweep=not args.disable_intro_sweep,
         use_raw_first_frame=args.use_raw_first_frame,
+        pause_when_idle=not args.no_pause_when_idle,
     )
     recon_cfg = ReconConfig(
         backend=args.recon_backend,

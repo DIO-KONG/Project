@@ -48,6 +48,7 @@ class EncodedFramePacket:
     encode_ms: float
     server_ts_ms: int
     vram_used_gb: float
+    ack_event_id: int = 0
     rgb_preview: np.ndarray | None = None  # optional hook for 3D recon / VLM sidecars
 
 
@@ -79,6 +80,7 @@ class EngineConfig:
     intro_sweep_delta_xyz: tuple[float, float, float] = (0.35, 0.0, 0.15)
     prefix_sample_indices: tuple[int, ...] = (0, 2, 4, 6, 8, 10, 12, 14)
     use_raw_first_frame: bool = False
+    pause_when_idle: bool = False
 
 
 def _query_vram_gb() -> tuple[float, float]:
@@ -241,6 +243,7 @@ class WorldEngine:
 
         self._closed = threading.Event()
         self._warm_ready = threading.Event()
+        self._client_active = threading.Event()
         self._running = False
         self._gen_thread: threading.Thread | None = None
         self._host_thread: threading.Thread | None = None
@@ -286,6 +289,13 @@ class WorldEngine:
     @property
     def is_warm(self) -> bool:
         return self._warm_ready.is_set()
+
+    def set_client_active(self, active: bool) -> None:
+        """Mark whether at least one player session is active (wakes idle GPU loop)."""
+        if active:
+            self._client_active.set()
+        else:
+            self._client_active.clear()
 
     def build_and_start(self) -> None:
         """Build the persistent pipeline once and start the background generation/host loops."""
@@ -380,6 +390,8 @@ class WorldEngine:
             preserve_last_frame=False,
             reason="client_init",
         )
+        if self.cfg.pause_when_idle:
+            self._client_active.set()
 
     def update_dynamic_prompt(self, prompt: str) -> None:
         """Seamless mid-session prompt intervention anchored on the player's latest generated frame."""
@@ -448,10 +460,27 @@ class WorldEngine:
             raise self._reset_exc_cls("engine_closed")
         if self.control.has_pending_switch() and chunk_id > 0:
             raise self._reset_exc_cls("pending_switch")
+        if (
+            self.cfg.pause_when_idle
+            and self._warm_ready.is_set()
+            and not self._client_active.is_set()
+            and chunk_id > 0
+        ):
+            raise self._reset_exc_cls("idle_pause")
 
     def _gen_loop(self) -> None:
         try:
             while not self._closed.is_set():
+                if (
+                    self.cfg.pause_when_idle
+                    and self._warm_ready.is_set()
+                    and not self._client_active.is_set()
+                ):
+                    log.info("WorldEngine warm & idle (0 clients); pausing GPU generation until client init")
+                    while not self._closed.is_set() and not self._client_active.is_set():
+                        self._client_active.wait(timeout=0.25)
+                    if self._closed.is_set():
+                        break
                 self._apply_pending_switch()
                 with self._state_lock:
                     prompt = self._active_prompt
@@ -487,6 +516,7 @@ class WorldEngine:
         self._rollout_chunks = max(self._rollout_chunks, chunk_id + 1)
         global_chunk_id = self._chunk_base + chunk_id
         gen_id = self._active_gen_id
+        latent_c2ws, ack_eid = self.control.get_chunk_pose_meta(chunk_id)
 
         if self._torch is not None and hasattr(fr, "is_cuda") and fr.is_cuda:
             torch = self._torch
@@ -496,12 +526,16 @@ class WorldEngine:
                 host_buf.copy_(u8, non_blocking=True)
                 ev = torch.cuda.Event()
                 ev.record(stream)
-            self._pending_gpu.put((gen_id, global_chunk_id, chunk_id, host_buf, ev, chunk_gen_start, frame_offset))
+            self._pending_gpu.put(
+                (gen_id, global_chunk_id, chunk_id, host_buf, ev, chunk_gen_start, frame_offset, latent_c2ws, ack_eid)
+            )
         else:
             # Dry / CPU tensor or numpy array [C, F, H, W] in [-1, 1]
             arr = fr.detach().cpu().numpy() if hasattr(fr, "detach") else np.asarray(fr)
             u8 = np.clip(np.round((np.transpose(arr, (1, 2, 3, 0)) + 1.0) * 127.5), 0, 255).astype(np.uint8)
-            self._pending_gpu.put((gen_id, global_chunk_id, chunk_id, u8, None, chunk_gen_start, frame_offset))
+            self._pending_gpu.put(
+                (gen_id, global_chunk_id, chunk_id, u8, None, chunk_gen_start, frame_offset, latent_c2ws, ack_eid)
+            )
 
     def _host_loop(self) -> None:
         warm_target = max(6, 18 // self.cfg.chunk_size + 2)
@@ -509,7 +543,7 @@ class WorldEngine:
             item = self._pending_gpu.get()
             if item is None:
                 break
-            gen_id, global_chunk_id, rollout_chunk_id, buf, ev, t0, off = item
+            gen_id, global_chunk_id, rollout_chunk_id, buf, ev, t0, off, latent_c2ws, ack_eid = item
             if ev is not None:
                 ev.synchronize()
                 rgb_batch = buf.numpy()
@@ -524,6 +558,9 @@ class WorldEngine:
                     self._warm_ready.set()
                     log.info("WorldEngine warm-up completed at chunk %d", global_chunk_id)
 
+            if self.cfg.pause_when_idle and not self._client_active.is_set():
+                continue
+
             # Drop stale in-flight chunks belonging to a superseded rollout so neither the
             # client nor LingBot-Map 2.0 sees a teleportation scene cut after init/reset.
             with self._state_lock:
@@ -537,7 +574,16 @@ class WorldEngine:
 
             alloc_gb, peak_gb = _query_vram_gb()
             self.peak_vram_gb = max(self.peak_vram_gb, peak_gb)
-            pose_c2w = self.control.get_current_pose_c2w()
+            fallback_pose = self.control.get_current_pose_c2w()
+
+            def _pose_for_frame(fidx: int) -> list[list[float]]:
+                if not latent_c2ws:
+                    return fallback_pose
+                if rollout_chunk_id == 0:
+                    lidx = 0 if fidx == 0 else (fidx - 1) // 4 + 1
+                else:
+                    lidx = fidx // 4
+                return latent_c2ws[min(len(latent_c2ws) - 1, max(0, lidx))]
 
             # Feed 3D sidecar: collect exact 8 uniformly spaced prefix frames across the 1s
             # intro sweep (rollout indices 0,2,...,14 regardless of chunk_size), then 1 kf/chunk.
@@ -559,9 +605,10 @@ class WorldEngine:
                                 kf = self._rollout_first_frame_rgb.copy()
                         else:
                             kf = rgb_batch[i].copy()
+                        pose_f = _pose_for_frame(fidx)
                         for cb3d in self._chunk_3d_callbacks:
                             try:
-                                cb3d(global_chunk_id, rollout_chunk_id, fidx, kf, pose_c2w)
+                                cb3d(global_chunk_id, rollout_chunk_id, fidx, kf, pose_f)
                             except Exception:
                                 log.exception("3D callback error")
 
@@ -569,17 +616,19 @@ class WorldEngine:
             futures = [self._encoder_pool.submit(_encode_rgb, rgb_batch[i], fmt, quality) for i in range(len(rgb_batch))]
             for i, fut in enumerate(futures):
                 img_bytes, encode_ms = fut.result()
+                fidx = off + i
                 pkt = EncodedFramePacket(
                     chunk_id=global_chunk_id,
-                    frame_idx_in_chunk=off + i,
-                    frame_id=global_chunk_id * self.frames_per_chunk + off + i,
+                    frame_idx_in_chunk=fidx,
+                    frame_id=global_chunk_id * self.frames_per_chunk + fidx,
                     fmt=fmt,
                     image_bytes=img_bytes,
-                    pose_c2w=pose_c2w,
+                    pose_c2w=_pose_for_frame(fidx),
                     chunk_gen_ms=round(self._last_chunk_gen_ms, 2),
                     encode_ms=round(encode_ms, 2),
                     server_ts_ms=int(time.time() * 1000),
                     vram_used_gb=alloc_gb,
+                    ack_event_id=ack_eid,
                 )
                 self.total_frames_emitted += 1
                 for cb in self._frame_callbacks:
@@ -590,6 +639,7 @@ class WorldEngine:
 
     def close(self, timeout: float = 10.0) -> None:
         self._closed.set()
+        self._client_active.set()
         if self._gen_thread is not None:
             self._gen_thread.join(timeout)
         if self._host_thread is not None:

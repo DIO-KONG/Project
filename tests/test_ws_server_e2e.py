@@ -62,12 +62,13 @@ async def _run_e2e() -> None:
 
             # Send camera_actions + se3_pose + dynamic prompt + reset across frames
             frames = []
-            while len(frames) < 12:
+            while len(frames) < 22:
                 msg = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=5.0))
                 if msg["type"] == "frame":
                     assert msg["format"] == "webp"
                     assert len(msg["image_bytes"]) > 100
                     assert np.asarray(msg["pose_c2w"]).shape == (4, 4)
+                    assert isinstance(msg.get("ack_event_id"), int)
                     frames.append(msg)
                     if len(frames) == 2:
                         await ws.send(
@@ -111,7 +112,8 @@ async def _run_e2e() -> None:
                     elif len(frames) == 10:
                         await ws.send(msgspec.msgpack.encode({"type": "reset", "event_id": 4}))
 
-            assert len(frames) == 12
+            assert len(frames) == 22
+            assert max(f["ack_event_id"] for f in frames) >= 1
             assert engine.error is None
 
     engine.close(timeout=5.0)
@@ -226,3 +228,126 @@ def test_prefix_sampling_exact_8_indices_and_raw_first_frame_toggle() -> None:
     engine2.update_dynamic_prompt("Sudden storm")
     engine2._apply_pending_switch()
     assert engine2.control.intro_sweep_remaining == 0
+
+
+def test_malformed_se3_event_does_not_kill_connection_and_map_priority() -> None:
+    asyncio.run(_run_malformed_and_map_priority())
+
+
+async def _run_malformed_and_map_priority() -> None:
+    from server.recon_3d import MapUpdatePacket
+    from server.world_engine import EncodedFramePacket
+
+    cfg = EngineConfig(backend="dry", width=256, height=144, chunk_size=2, frame_num=81, dry_chunk_seconds=0.01)
+    engine = WorldEngine(cfg)
+    engine.build_and_start()
+    srv = RealtimeStreamingServer(engine, max_send_queue=2)
+    srv.attach_loop(asyncio.get_running_loop())
+
+    async with websockets.serve(srv.handle_client, "127.0.0.1", 0, max_size=2**23) as ws_srv:
+        port = ws_srv.sockets[0].getsockname()[1]
+        url = f"ws://127.0.0.1:{port}/v1/realtime_video/generate"
+        async with websockets.connect(url, max_size=2**23) as ws:
+            await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": "Fault tolerance test"}))
+            ready = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            assert ready["type"] == "ready"
+
+            # Wait for 1 frame, then inject malformed NaN se3_pose event
+            first = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            assert first["type"] == "frame"
+            bad_pose = np.eye(4, dtype=np.float32)
+            bad_pose[0, 3] = float("nan")
+            await ws.send(
+                msgspec.msgpack.encode(
+                    {
+                        "type": "event",
+                        "kind": "se3_pose",
+                        "event_id": 99,
+                        "payload": {"poses_c2w": [bad_pose.tolist()]},
+                    }
+                )
+            )
+
+            # Connection must remain alive and keep streaming frames cleanly
+            more_frames = 0
+            while more_frames < 4:
+                msg = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                if msg["type"] == "frame":
+                    more_frames += 1
+            assert more_frames == 4
+            assert engine.error is None
+
+    engine.close(timeout=5.0)
+
+    # Verify map_update lives in its own non-evictable slot ahead of saturated frame_q
+    srv2 = RealtimeStreamingServer(WorldEngine(cfg), max_send_queue=2)
+    srv2.attach_loop(asyncio.get_running_loop())
+    srv2._active_frame_queue = asyncio.Queue(maxsize=2)
+    srv2._active_map_queue = asyncio.Queue(maxsize=1)
+    srv2._active_send_wake = asyncio.Event()
+
+    for fid in range(4):
+        srv2._on_engine_frame(
+            EncodedFramePacket(
+                chunk_id=0,
+                frame_idx_in_chunk=fid,
+                frame_id=fid,
+                fmt="webp",
+                image_bytes=b"abc",
+                pose_c2w=np.eye(4).tolist(),
+                chunk_gen_ms=10.0,
+                encode_ms=1.0,
+                server_ts_ms=1,
+                vram_used_gb=0.0,
+                ack_event_id=fid,
+            )
+        )
+    srv2._on_map_update(
+        MapUpdatePacket(
+            chunk_id=0,
+            points_xyz=[[0.0, 0.0, 1.0]],
+            points_rgb=[[255, 255, 255]],
+            pose_map_c2w=np.eye(4).tolist(),
+            explored_ratio=0.1,
+            nearest_obstacle_dist=1.0,
+            collision_risk=0.0,
+            d_ref=1.0,
+            total_voxels=1,
+            consensus_points=1,
+            recon_ms=1.0,
+            server_ts_ms=1,
+        )
+    )
+    await asyncio.sleep(0)
+    assert srv2._active_frame_queue.qsize() == 2
+    assert srv2._dropped_ws_frames == 2
+    assert srv2._active_map_queue.qsize() == 1
+    first_out = msgspec.msgpack.decode(srv2._active_map_queue.get_nowait())
+    assert first_out["type"] == "map_update"
+
+
+def test_world_engine_pauses_when_idle_and_wakes_on_init() -> None:
+    cfg = EngineConfig(
+        backend="dry",
+        width=256,
+        height=144,
+        chunk_size=2,
+        frame_num=65,
+        dry_chunk_seconds=0.01,
+        pause_when_idle=True,
+    )
+    engine = WorldEngine(cfg)
+    engine.build_and_start()
+    try:
+        time.sleep(0.15)
+        assert engine.is_warm
+        assert engine.total_frames_emitted == 0
+
+        engine.configure_session(prompt="Wake on client init")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and engine.total_frames_emitted < 8:
+            time.sleep(0.02)
+        assert engine.total_frames_emitted >= 8
+        assert engine.error is None
+    finally:
+        engine.close(timeout=3.0)
