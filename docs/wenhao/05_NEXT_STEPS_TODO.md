@@ -13,15 +13,15 @@
 - [x] **增加轻量 HTTP `/health` 探活端点（[`server/ws_server.py`](../../server/ws_server.py)）**：利用 `websockets.serve(..., process_request=...)` 在同端口返回 JSON 状态（`engine`、`recon_backend`、`warm`、`active_client`、`vram_used_gb`、`uptime_s`），方便本机/队友/TA 通过 `curl https://colab.diokong.com/health` 或浏览器 1 秒确认隧道与 GPU 就绪状态。
 
 ### 2. 升级自动化压测与诊断台（[`scripts/test_ws_client.py`](../../scripts/test_ws_client.py) 或新增诊断脚本）
-- [ ] 支持自定义 `--first-frame <img_path>`、`--first-depth <npy_path>` 与 `--prompt` 参数。
-- [ ] 支持**剧本化相机轨迹回放（Scenario Script）**，端到端回归近期重构的核心机制：
+- [x] 支持自定义 `--first-frame <img_path>`、`--first-depth <npy_path>` 与 `--prompt` 参数。
+- [x] 支持**剧本化相机轨迹回放（Scenario Script）**，端到端回归近期重构的核心机制：
   - 开局 `1.0 s` 确定性纯平移扫掠与交接后静置（验证零基线退化防护）；
   - 低头看地（验证世界垂直躯干带防地板误报）；
   - 直走撞墙（验证 2 帧连续确认 + `near-clip` 贴墙 disambiguation）；
   - 仰望天空（验证开阔恢复至 `8.0`）；
   - 快速转头（验证 `45°/s` Rodrigues 钳制 + 3 级 `persistent` 门控）；
   - `dynamic_prompt` 与 `< 1 s` 热重置（`reset`）。
-- [ ] 支持一键诊断落盘：将收到的 RGB 流封装为 `.mp4`、将体素共识点云导出为 `.ply`、并导出逐帧/逐 `map_update` 时序 CSV/JSON（`collision_risk`、`nearest_obstacle_dist`、`d_ref`、`consensus_points`、`ack_event_id` 延迟）。
+- [x] 支持一键诊断落盘：将收到的 RGB 流封装为 `.mp4`、将体素共识点云导出为 `.ply`、并导出逐帧/逐 `map_update` 时序 CSV/JSON（`collision_risk`、`nearest_obstacle_dist`、`d_ref`、`consensus_points`、`ack_event_id` 延迟）。
 
 ### 3. Colab G4 真机双流复测与论文第 5–6 章消融实验
 > 现有 `benchmarks/*.json` 均早于「8 帧确定性扫掠 / 3 级 `persistent` / 世界垂直混合碰撞 / 独立 `map_q` / 空闲暂停 / `quality=88`」4 轮后端重构，需要重测并生成 [`docs/report/README.md`](../report/README.md) 所需的真实量化数据与图表。
@@ -38,8 +38,8 @@
 ## P1 — 团队提速器（不越权但彻底消除队友联调摩擦）
 
 ### 4. 为 [`scripts/mock_server.py`](../../scripts/mock_server.py) 增加 `--replay <recording.msgpack>` 真机回放模式
-- [ ] 在 G4 上录制 1 段 30–60 秒的**真实双流 MessagePack 数据包**（含真实 LingBot-World `832×464` WebP 帧与真实 `LingBot-Map 2.0` 点云/碰撞遥测）。
-- [ ] 让 `scripts/mock_server.py --replay` 支持零 Colab CU 成本离线循环回放，使队友 B 在本地即可对着真实画质与真实点云调优前景着色、空间锐化与 3D 雷达 HUD（同时作为本地 E2E 回归基准）。
+- [x] 在 G4 上录制 1 段 30–60 秒的**真实双流 MessagePack 数据包**（含真实 LingBot-World `832×464` WebP 帧与真实 `LingBot-Map 2.0` 点云/碰撞遥测）。
+- [x] 让 `scripts/mock_server.py --replay` 支持零 Colab CU 成本离线循环回放，使队友 B 在本地即可对着真实画质与真实点云调优前景着色、空间锐化与 3D 雷达 HUD（同时作为本地 E2E 回归基准）。
 
 ### 5. 准备 1–2 组带真值米制深度 `.npy` 的工程测试首帧包
 - [ ] 在不替代队友 C 最终游戏关卡美术的前提下，制作 1–2 组严格符合 [`assets/first_frames/README.md`](../../assets/first_frames/README.md)（`16:9`、`hFOV ≈ 90°`、水平机位 `roll=0°, pitch≈0°`）的工程测试图 + 对应真值 `first_depth_m.npy`（作为后端测试夹具）：

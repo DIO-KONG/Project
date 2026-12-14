@@ -99,6 +99,7 @@ class RealtimeStreamingServer:
             "height": self.engine.height,
             "fps": self.engine.cfg.fps,
             "warm": self.engine.is_warm,
+            "recon_warm": self.recon.is_warm if self.recon is not None else True,
             "active_client": self._active_ws is not None,
             "vram_used_gb": alloc_gb,
             "peak_vram_gb": round(max(self.engine.peak_vram_gb, peak_gb), 2),

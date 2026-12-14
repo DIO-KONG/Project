@@ -56,14 +56,20 @@ pip install -r requirements-local.txt
 
 在不连接 Colab G4 的情况下，本地可直接启动协议兼容的模拟推流器：
 
-```bash
-./.venv/bin/python scripts/mock_server.py --port 30000 --fps 16
-```
+- **合成渲染模式**（无需任何录包，随时可用）：
+  ```bash
+  ./.venv/bin/python scripts/mock_server.py --port 30000 --fps 16
+  ```
+- **真机录包离线回放模式**（强烈推荐！向 Wenhao 获取 G4 实录的 `recording.msgpack` 后即可零 CU 成本回放真实 `832×464` 背景帧与真实 `LingBot-Map 2.0` 点云/碰撞遥测）：
+  ```bash
+  ./.venv/bin/python scripts/mock_server.py --replay recordings/g4_v2_default/recording.msgpack --port 30000 --fps 16
+  # 可选：--replay-pacing recorded 按原始帧间时间戳回放；--no-loop 播完一遍即停
+  ```
 
-启动后即可在本地连接 `ws://127.0.0.1:30000/v1/realtime_video/generate`，验证：
+启动后可先用 `GET /health` 1 秒确认服务与模式（本地 `http://127.0.0.1:30000/health`，云端真机 `https://colab.diokong.com/health`），再在本地连接 `ws://127.0.0.1:30000/v1/realtime_video/generate`，验证：
 - MessagePack 二进制帧接收与异步 Ring Buffer；
 - 键盘/鼠标 `camera_actions` / `se3_pose` 控制回环；
-- 模拟 3D 雷达点云、碰撞距离告警与 `game_state` 闭环 HUD。
+- 模拟/真实 3D 雷达点云、碰撞距离告警与 `game_state` 闭环 HUD。
 
 ---
 

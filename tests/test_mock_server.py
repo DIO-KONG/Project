@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import io
+import json
+import struct
 import sys
+import urllib.request
 from pathlib import Path
 
 import msgspec.msgpack
@@ -124,5 +127,193 @@ def test_mock_server_ws_rejects_non_16_9_and_recovers() -> None:
                         saw_frame = True
                         break
                 assert saw_frame
+
+    asyncio.run(_run())
+
+
+def _write_test_recording(path: Path, messages: list[tuple[float, dict]]) -> None:
+    with open(path, "wb") as fp:
+        fp.write(b"C414REC1")
+        for ts, msg in messages:
+            raw = msgspec.msgpack.encode(msg)
+            fp.write(struct.pack("<dI", ts, len(raw)))
+            fp.write(raw)
+
+
+def test_load_replay_recording_validation(tmp_path: Path) -> None:
+    ms = _load_mock_server()
+
+    bad_hdr = tmp_path / "bad_magic.msgpack"
+    bad_hdr.write_bytes(b"BADMAGIC123456")
+    with pytest.raises(ValueError, match="Invalid recording header"):
+        ms.load_replay_recording(bad_hdr)
+
+    no_frames = tmp_path / "no_frames.msgpack"
+    _write_test_recording(
+        no_frames,
+        [(0.01, {"type": "ready", "engine": "lingbot-world-v2-realtime", "width": 832, "height": 464})],
+    )
+    with pytest.raises(ValueError, match="no frame packets"):
+        ms.load_replay_recording(no_frames)
+
+
+def test_mock_server_replay_mode_streams_loops_acks_and_resets(tmp_path: Path) -> None:
+    ms = _load_mock_server()
+    rec_path = tmp_path / "recorded.msgpack"
+    records: list[tuple[float, dict]] = [
+        (
+            0.01,
+            {
+                "type": "ready",
+                "engine": "lingbot-world-v2-realtime",
+                "recon_backend": "lingbot_map2",
+                "width": 832,
+                "height": 464,
+                "fps": 16,
+                "chunk_frames": 4,
+            },
+        ),
+        (
+            0.02,
+            {
+                "type": "map_update",
+                "chunk_id": 0,
+                "points_xyz": [[0.1, 0.2, 1.5], [-0.4, 0.0, 2.2]],
+                "points_rgb": [[200, 180, 150], [90, 120, 210]],
+                "pose_map_c2w": np.eye(4).tolist(),
+                "explored_ratio": 0.25,
+                "nearest_obstacle_dist": 1.2,
+                "collision_risk": 0.0,
+                "d_ref": 1.5,
+                "total_voxels": 100,
+                "consensus_points": 2,
+                "recon_ms": 85.0,
+            },
+        ),
+    ]
+    for fidx in range(4):
+        records.append(
+            (
+                0.03 + fidx * 0.05,
+                {
+                    "type": "frame",
+                    "chunk_id": 0,
+                    "frame_idx_in_chunk": fidx,
+                    "frame_id": fidx,
+                    "format": "webp",
+                    "image_bytes": f"WEBP-MARKER-{fidx}".encode("ascii"),
+                    "pose_c2w": np.eye(4).tolist(),
+                    "ack_event_id": 0,
+                    "telemetry": {"chunk_gen_ms": 180.0, "encode_ms": 2.0, "vram_used_gb": 36.2},
+                },
+            )
+        )
+    _write_test_recording(rec_path, records)
+    rec = ms.load_replay_recording(rec_path)
+    assert rec.frame_count == 4
+    assert rec.map_count == 1
+    assert rec.source_engine == "lingbot-world-v2-realtime"
+    assert rec.recon_backend == "lingbot_map2"
+
+    async def _run() -> None:
+        health_handler = ms.make_health_handler(200, rec)
+        async with websockets.serve(
+            lambda ws: ms.handle_client(ws, 200, replay=rec, replay_pacing="fps", replay_loop=True),
+            "127.0.0.1",
+            0,
+            process_request=health_handler,
+            max_size=2**23,
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+
+            def _fetch_health() -> dict:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as resp:
+                    assert resp.status == 200
+                    return json.loads(resp.read().decode("utf-8"))
+
+            health = await asyncio.to_thread(_fetch_health)
+            assert health["engine"] == "replay"
+            assert health["source_engine"] == "lingbot-world-v2-realtime"
+            assert health["replay_frames"] == 4
+
+            async with websockets.connect(f"ws://127.0.0.1:{port}/v1/realtime_video/generate") as ws:
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "init",
+                            "prompt": "bad ratio test",
+                            "first_frame": _encode_png(832, 480),
+                        }
+                    )
+                )
+                err = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert err["type"] == "error"
+                assert err["code"] == "invalid_first_frame"
+
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "init",
+                            "prompt": "valid 16:9 replay init",
+                            "first_frame": _encode_png(832, 464),
+                        }
+                    )
+                )
+                ready = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert ready["type"] == "ready"
+                assert ready["engine"] == "replay"
+                assert ready["source_engine"] == "lingbot-world-v2-realtime"
+                assert ready["recon_backend"] == "lingbot_map2"
+                assert ready["width"] == 832 and ready["height"] == 464
+
+                # Read past first 4 frames + loop wrap into second cycle (chunk_id increments, map_update preserved)
+                frames = []
+                maps = []
+                while len(frames) < 6:
+                    pkt = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    if pkt["type"] == "map_update":
+                        maps.append(pkt)
+                    elif pkt["type"] == "frame":
+                        frames.append(pkt)
+                        if len(frames) == 5:
+                            await ws.send(
+                                msgspec.msgpack.encode(
+                                    {
+                                        "type": "event",
+                                        "kind": "camera_actions",
+                                        "event_id": 42,
+                                        "payload": {"transitions": [{"actions": ["W"]}]},
+                                    }
+                                )
+                            )
+
+                assert [f["frame_id"] for f in frames] == [0, 1, 2, 3, 4, 5]
+                assert frames[0]["chunk_id"] == 0
+                assert frames[4]["chunk_id"] == 1
+                assert len(maps) >= 2
+                assert maps[0]["points_xyz"] == [[0.1, 0.2, 1.5], [-0.4, 0.0, 2.2]]
+
+                # Wait briefly for an acked frame (event_id=42), then test reset rewind
+                acked = None
+                for _ in range(8):
+                    pkt = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    if pkt["type"] == "frame" and pkt.get("ack_event_id") == 42:
+                        acked = pkt
+                        break
+                assert acked is not None
+
+                await ws.send(msgspec.msgpack.encode({"type": "reset", "event_id": 43}))
+                rewound = None
+                prev_fid = acked["frame_id"]
+                for _ in range(10):
+                    pkt = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    if pkt["type"] == "frame":
+                        assert pkt["frame_id"] > prev_fid
+                        prev_fid = pkt["frame_id"]
+                        if pkt["ack_event_id"] == 43 and pkt["frame_idx_in_chunk"] == 0:
+                            rewound = pkt
+                            break
+                assert rewound is not None
+                assert rewound["image_bytes"] == b"WEBP-MARKER-0"
 
     asyncio.run(_run())

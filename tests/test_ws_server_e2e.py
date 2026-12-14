@@ -399,6 +399,7 @@ async def _run_health_and_ws_coexist() -> None:
             assert payload["status"] == "ok"
             assert payload["engine"] == "dry"
             assert payload["warm"] is True
+            assert payload["recon_warm"] is True
             assert payload["active_client"] is False
             assert payload["flags"] == {
                 "enable_intro_sweep": False,
@@ -476,3 +477,43 @@ def test_run_server_build_cmd_forwards_env_flags() -> None:
     assert cmd_custom[cmd_custom.index("--frame-num") + 1] == "1201"
     assert cmd_custom[cmd_custom.index("--default-image") + 1] == "/tmp/a.png"
     assert cmd_custom[cmd_custom.index("--metrics-out") + 1] == "/tmp/m.json"
+
+
+def test_recon_warm_flag_and_idle_wake_resets_chunk_gen_ms() -> None:
+    from server.recon_3d import ReconConfig, StreamingRecon3D
+
+    cfg = EngineConfig(
+        backend="dry",
+        width=256,
+        height=144,
+        chunk_size=2,
+        frame_num=81,
+        dry_chunk_seconds=0.01,
+        pause_when_idle=True,
+    )
+    recon = StreamingRecon3D(ReconConfig(backend="dry", emit_min_interval_s=0.0))
+    recon.start()
+    engine = WorldEngine(cfg)
+    captured = []
+    engine.register_frame_callback(captured.append)
+    engine.build_and_start()
+    srv = RealtimeStreamingServer(engine, recon=recon)
+    try:
+        assert recon.is_warm is True
+        assert srv.health_payload()["recon_warm"] is True
+
+        # Wait longer than dry_chunk_seconds while idle so any stale _last_chunk_t0 would be obvious
+        time.sleep(0.25)
+        assert len(captured) == 0
+
+        engine.set_client_active(True)
+        engine.configure_session(prompt="Wake chunk_gen_ms check")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and len(captured) < 6:
+            time.sleep(0.02)
+        assert len(captured) >= 6
+        # Rollout chunk 0 after waking from idle pause must report 0.0, not the idle sleep duration (~250 ms)
+        assert captured[0].chunk_gen_ms == 0.0
+    finally:
+        recon.close(timeout=3.0)
+        engine.close(timeout=3.0)

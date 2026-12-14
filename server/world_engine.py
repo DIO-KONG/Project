@@ -255,6 +255,7 @@ class WorldEngine:
         self._expected_gen_id = 0
         self._active_gen_id = 0
         self._last_chunk_t0: float | None = None
+        self._last_chunk_gen_id: int | None = None
         self._last_chunk_gen_ms: float = 0.0
         self.error: BaseException | None = None
         self.total_frames_emitted = 0
@@ -551,9 +552,16 @@ class WorldEngine:
                 rgb_batch = buf
 
             if off == 0:
-                if self._last_chunk_t0 is not None:
+                if (
+                    rollout_chunk_id > 0
+                    and self._last_chunk_t0 is not None
+                    and self._last_chunk_gen_id == gen_id
+                ):
                     self._last_chunk_gen_ms = (t0 - self._last_chunk_t0) * 1000.0
+                else:
+                    self._last_chunk_gen_ms = 0.0
                 self._last_chunk_t0 = t0
+                self._last_chunk_gen_id = gen_id
                 if not self._warm_ready.is_set() and global_chunk_id >= warm_target:
                     self._warm_ready.set()
                     log.info("WorldEngine warm-up completed at chunk %d", global_chunk_id)

@@ -185,9 +185,9 @@ def main() -> None:
     PID_PATH.write_text(str(proc.pid))
     print(f"[run_server] Started server PID={proc.pid}, log={LOG_PATH}")
 
-    # Wait up to 90 s for pipeline build + WebSocket bind (chunk warm-up continues in background)
+    # Wait up to 150 s for pipeline build + WebSocket bind (chunk warm-up continues in background)
     t0 = time.monotonic()
-    while time.monotonic() - t0 < 90.0:
+    while time.monotonic() - t0 < 150.0:
         if proc.poll() is not None:
             print(f"[run_server] ERROR: server exited early with code {proc.returncode}")
             print(LOG_PATH.read_text(errors="replace")[-3000:])

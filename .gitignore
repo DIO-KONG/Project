@@ -26,6 +26,8 @@ wheels/
 recordings/
 *.mp4
 *.mkv
+*.msgpack
+*.ply
 *.nsys-rep
 *.sqlite
 

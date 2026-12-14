@@ -6,7 +6,7 @@
 #   1. `./.venv/bin/colab new -s csc4140-g4 --gpu G4` (or `acquire_g4.py`)
 #   2. `./.venv/bin/colab drivemount -s csc4140-g4` (run interactively by Wenhao in local terminal)
 # Usage:
-#   ./.venv/bin/colab ssh -s csc4140-g4 -- bash < scripts/colab/bootstrap_g4.sh
+#   ./.venv/bin/colab ssh -s csc4140-g4 -i ~/.ssh/colab -- bash < scripts/colab/bootstrap_g4.sh
 #   ./.venv/bin/colab exec -s csc4140-g4 -f scripts/colab/run_server.py
 #   ./.venv/bin/colab exec -s csc4140-g4 --env "CF_TUNNEL_TOKEN=$CF_TUNNEL_TOKEN" -f scripts/colab/start_tunnel.py
 set -euo pipefail

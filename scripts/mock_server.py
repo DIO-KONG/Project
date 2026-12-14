@@ -6,13 +6,18 @@ Schema matches live `server/ws_server.py` (`ready`, `frame`, `map_update`, `game
 
 Usage:
     ./.venv/bin/python scripts/mock_server.py --host 127.0.0.1 --port 30000 --fps 16
+    ./.venv/bin/python scripts/mock_server.py --replay benchmarks/runs/full_suite/recording.msgpack --fps 16
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+from http import HTTPStatus
 import io
+import json
 import math
+from pathlib import Path
+import struct
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +26,99 @@ import msgspec.msgpack
 import numpy as np
 from PIL import Image, ImageDraw
 import websockets
+from websockets.datastructures import Headers
+from websockets.http11 import Response
+
+RECORDING_MAGIC = b"C414REC1"
+_REC_HEADER_STRUCT = struct.Struct("<dI")
+
+
+@dataclass
+class ReplayRecording:
+    """Loaded `C414REC1` binary recording of real `ready` / `frame` / `map_update` packets."""
+
+    path: str
+    width: int
+    height: int
+    fps: int
+    chunk_frames: int
+    source_engine: str
+    recon_backend: str
+    entries: list[tuple[float, dict[str, Any]]]
+    frame_count: int
+    map_count: int
+    max_chunk_id: int
+
+
+def load_replay_recording(path: str | Path) -> ReplayRecording:
+    """Load a `C414REC1` recording produced by `scripts/test_ws_client.py --record-msgpack`."""
+    p = Path(path)
+    width = 832
+    height = 464
+    fps = 16
+    chunk_frames = 16
+    source_engine = "unknown"
+    recon_backend = "none"
+    entries: list[tuple[float, dict[str, Any]]] = []
+    frame_count = 0
+    map_count = 0
+    max_chunk_id = 0
+    saw_ready = False
+
+    with open(p, "rb") as fp:
+        magic = fp.read(len(RECORDING_MAGIC))
+        if magic != RECORDING_MAGIC:
+            raise ValueError(f"Invalid recording header in {p}: expected {RECORDING_MAGIC!r}, got {magic!r}")
+        while True:
+            hdr = fp.read(_REC_HEADER_STRUCT.size)
+            if not hdr:
+                break
+            if len(hdr) != _REC_HEADER_STRUCT.size:
+                raise ValueError(f"Truncated recording entry header in {p}")
+            rel_ts_s, length = _REC_HEADER_STRUCT.unpack(hdr)
+            raw = fp.read(length)
+            if len(raw) != length:
+                raise ValueError(f"Truncated recording payload in {p} (expected {length} bytes, got {len(raw)})")
+            msg = msgspec.msgpack.decode(raw)
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            if mtype == "ready" and not saw_ready:
+                saw_ready = True
+                width = int(msg.get("width", width) or width)
+                height = int(msg.get("height", height) or height)
+                fps = int(msg.get("fps", fps) or fps)
+                chunk_frames = int(msg.get("chunk_frames", chunk_frames) or chunk_frames)
+                source_engine = str(msg.get("engine", source_engine) or source_engine)
+                recon_backend = str(msg.get("recon_backend", recon_backend) or recon_backend)
+            elif mtype in ("frame", "map_update"):
+                entries.append((float(rel_ts_s), msg))
+                cid = int(msg.get("chunk_id", 0) or 0)
+                if cid > max_chunk_id:
+                    max_chunk_id = cid
+                if mtype == "frame":
+                    frame_count += 1
+                else:
+                    map_count += 1
+
+    if frame_count == 0:
+        raise ValueError(f"Recording {p} contains no frame packets")
+    if map_count > 0 and recon_backend == "none":
+        recon_backend = "recorded"
+
+    return ReplayRecording(
+        path=str(p),
+        width=width,
+        height=height,
+        fps=fps,
+        chunk_frames=chunk_frames,
+        source_engine=source_engine,
+        recon_backend=recon_backend,
+        entries=entries,
+        frame_count=frame_count,
+        map_count=map_count,
+        max_chunk_id=max_chunk_id,
+    )
 
 
 @dataclass
@@ -236,10 +334,23 @@ def build_mock_game_state(state: MockWorldState) -> dict[str, Any]:
     }
 
 
-async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> None:
-    state = MockWorldState(fps=default_fps)
+async def handle_client(
+    ws: websockets.ServerConnection,
+    default_fps: int,
+    *,
+    replay: ReplayRecording | None = None,
+    replay_pacing: str = "fps",
+    replay_loop: bool = True,
+) -> None:
+    state = MockWorldState(
+        width=replay.width if replay is not None else 832,
+        height=replay.height if replay is not None else 464,
+        fps=default_fps,
+        chunk_frames=replay.chunk_frames if replay is not None else 16,
+    )
     initialized = asyncio.Event()
     stop_event = asyncio.Event()
+    replay_reset_event = asyncio.Event()
 
     async def recv_loop() -> None:
         try:
@@ -265,31 +376,51 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                                 )
                             )
                             continue
-                    size = str(msg.get("size", "832x464")).split("x")
-                    if len(size) == 2:
-                        state.width, state.height = int(size[0]), int(size[1])
-                    state.fps = int(msg.get("fps", default_fps))
-                    state.chunk_frames = int(msg.get("num_frames", 16))
-                    state.prompt = str(msg.get("prompt", state.prompt))
-                    state.output_format = str(msg.get("realtime_output_format", "webp"))
-                    state.output_quality = int(msg.get("output_compression", 88))
-                    state.enable_3d_map = bool(msg.get("enable_3d_map", True))
-                    state.start_ts = time.monotonic()
-                    await ws.send(
-                        msgspec.msgpack.encode(
-                            {
-                                "type": "ready",
-                                "engine": "mock",
-                                "recon_backend": "mock" if state.enable_3d_map else "none",
-                                "width": state.width,
-                                "height": state.height,
-                                "fps": state.fps,
-                                "chunk_frames": state.chunk_frames,
-                                "warm": True,
-                                "server_ts_ms": int(time.time() * 1000),
-                            }
-                        )
-                    )
+                    if replay is not None:
+                        state.width = replay.width
+                        state.height = replay.height
+                        state.chunk_frames = replay.chunk_frames
+                        state.fps = int(msg.get("fps") or default_fps or replay.fps)
+                        state.prompt = str(msg.get("prompt", state.prompt))
+                        state.enable_3d_map = bool(msg.get("enable_3d_map", True))
+                        state.start_ts = time.monotonic()
+                        ready_payload = {
+                            "type": "ready",
+                            "engine": "replay",
+                            "source_engine": replay.source_engine,
+                            "recon_backend": (
+                                replay.recon_backend if (state.enable_3d_map and replay.map_count > 0) else "none"
+                            ),
+                            "width": state.width,
+                            "height": state.height,
+                            "fps": state.fps,
+                            "chunk_frames": state.chunk_frames,
+                            "warm": True,
+                            "server_ts_ms": int(time.time() * 1000),
+                        }
+                    else:
+                        size = str(msg.get("size", "832x464")).split("x")
+                        if len(size) == 2:
+                            state.width, state.height = int(size[0]), int(size[1])
+                        state.fps = int(msg.get("fps", default_fps))
+                        state.chunk_frames = int(msg.get("num_frames", 16))
+                        state.prompt = str(msg.get("prompt", state.prompt))
+                        state.output_format = str(msg.get("realtime_output_format", "webp"))
+                        state.output_quality = int(msg.get("output_compression", 88))
+                        state.enable_3d_map = bool(msg.get("enable_3d_map", True))
+                        state.start_ts = time.monotonic()
+                        ready_payload = {
+                            "type": "ready",
+                            "engine": "mock",
+                            "recon_backend": "mock" if state.enable_3d_map else "none",
+                            "width": state.width,
+                            "height": state.height,
+                            "fps": state.fps,
+                            "chunk_frames": state.chunk_frames,
+                            "warm": True,
+                            "server_ts_ms": int(time.time() * 1000),
+                        }
+                    await ws.send(msgspec.msgpack.encode(ready_payload))
                     initialized.set()
                 elif mtype == "event":
                     try:
@@ -320,20 +451,86 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                     except (ValueError, TypeError, IndexError, KeyError):
                         pass
                 elif mtype == "reset":
+                    if "event_id" in msg and msg["event_id"] is not None:
+                        state.last_event_id = int(msg["event_id"])
                     state.x = state.z = state.yaw = state.pitch = 0.0
                     state.hp = 100
                     state.score = 0
                     state.artifacts_found = 0
                     state.start_ts = time.monotonic()
                     state.active_event = "World reset"
+                    if replay is not None:
+                        replay_reset_event.set()
         except websockets.ConnectionClosed:
             pass
         finally:
             stop_event.set()
             initialized.set()
+            replay_reset_event.set()
 
     async def stream_loop() -> None:
         await initialized.wait()
+        if replay is not None:
+            idx = 0
+            out_frame_id = 0
+            chunk_offset = 0
+            prev_rec_ts: float | None = None
+            n_entries = len(replay.entries)
+            while not stop_event.is_set() and idx < n_entries:
+                if replay_reset_event.is_set():
+                    replay_reset_event.clear()
+                    idx = 0
+                    prev_rec_ts = None
+                    chunk_offset += replay.max_chunk_id + 1
+
+                rec_ts, orig_msg = replay.entries[idx]
+                mtype = orig_msg.get("type")
+                t_loop = time.perf_counter()
+
+                if mtype == "map_update":
+                    if state.enable_3d_map:
+                        out_map = dict(orig_msg)
+                        out_map["chunk_id"] = int(orig_msg.get("chunk_id", 0) or 0) + chunk_offset
+                        out_map["server_ts_ms"] = int(time.time() * 1000)
+                        try:
+                            await ws.send(msgspec.msgpack.encode(out_map))
+                        except websockets.ConnectionClosed:
+                            break
+                elif mtype == "frame":
+                    out_frame = dict(orig_msg)
+                    out_frame["frame_id"] = out_frame_id
+                    out_frame["chunk_id"] = int(orig_msg.get("chunk_id", 0) or 0) + chunk_offset
+                    out_frame["ack_event_id"] = state.last_event_id
+                    tel = dict(orig_msg.get("telemetry") or {})
+                    tel["server_ts_ms"] = int(time.time() * 1000)
+                    out_frame["telemetry"] = tel
+                    try:
+                        await ws.send(msgspec.msgpack.encode(out_frame))
+                    except websockets.ConnectionClosed:
+                        break
+                    out_frame_id += 1
+
+                    if replay_pacing == "recorded" and prev_rec_ts is not None:
+                        target_dt = max(0.0, min(1.0, rec_ts - prev_rec_ts))
+                    else:
+                        target_dt = 1.0 / max(1, state.fps)
+                    prev_rec_ts = rec_ts
+                    sleep_s = target_dt - (time.perf_counter() - t_loop)
+                    if sleep_s > 0:
+                        try:
+                            await asyncio.wait_for(replay_reset_event.wait(), timeout=sleep_s)
+                        except asyncio.TimeoutError:
+                            pass
+
+                idx += 1
+                if idx >= n_entries:
+                    if not replay_loop:
+                        break
+                    idx = 0
+                    prev_rec_ts = None
+                    chunk_offset += replay.max_chunk_id + 1
+            return
+
         frame_id = 0
         while not stop_event.is_set():
             dt = 1.0 / max(1, state.fps)
@@ -377,9 +574,76 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
     await asyncio.gather(recv_loop(), stream_loop())
 
 
-async def run_server(host: str, port: int, fps: int) -> None:
-    print(f"[mock_server] Listening on ws://{host}:{port}/v1/realtime_video/generate ({fps} FPS)")
-    async with websockets.serve(lambda ws: handle_client(ws, fps), host, port, max_size=2**23):
+def make_health_handler(fps: int, replay: ReplayRecording | None = None):
+    """Build an HTTP `/health` and `/healthz` handler matching `server/ws_server.py`."""
+    started_at = time.monotonic()
+
+    def _process_request(connection: Any, request: Any) -> Response | None:
+        del connection
+        raw_path = getattr(request, "path", "") or ""
+        path = raw_path.split("?", 1)[0].rstrip("/") or "/"
+        if path not in ("/health", "/healthz"):
+            return None
+        payload = {
+            "status": "ok",
+            "error": None,
+            "engine": "replay" if replay is not None else "mock",
+            "source_engine": replay.source_engine if replay is not None else None,
+            "recon_backend": replay.recon_backend if replay is not None else "mock",
+            "width": replay.width if replay is not None else 832,
+            "height": replay.height if replay is not None else 464,
+            "fps": fps,
+            "warm": True,
+            "replay_frames": replay.frame_count if replay is not None else 0,
+            "replay_map_updates": replay.map_count if replay is not None else 0,
+            "uptime_s": round(time.monotonic() - started_at, 2),
+            "server_ts_ms": int(time.time() * 1000),
+        }
+        body = (json.dumps(payload) + "\n").encode("utf-8")
+        headers = Headers(
+            [
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"),
+                ("Access-Control-Allow-Origin", "*"),
+            ]
+        )
+        resp_body = b"" if getattr(request, "method", "GET") == "HEAD" else body
+        return Response(int(HTTPStatus.OK), HTTPStatus.OK.phrase, headers, resp_body)
+
+    return _process_request
+
+
+async def run_server(
+    host: str,
+    port: int,
+    fps: int,
+    *,
+    replay: ReplayRecording | None = None,
+    replay_pacing: str = "fps",
+    replay_loop: bool = True,
+) -> None:
+    if replay is not None:
+        print(
+            f"[mock_server] Replaying {replay.path} ({replay.frame_count} frames, "
+            f"{replay.map_count} map_updates, {replay.width}x{replay.height}, source={replay.source_engine}) "
+            f"on ws://{host}:{port}/v1/realtime_video/generate (pacing={replay_pacing}, loop={replay_loop})"
+        )
+    else:
+        print(f"[mock_server] Listening on ws://{host}:{port}/v1/realtime_video/generate ({fps} FPS)")
+    async with websockets.serve(
+        lambda ws: handle_client(
+            ws,
+            fps,
+            replay=replay,
+            replay_pacing=replay_pacing,
+            replay_loop=replay_loop,
+        ),
+        host,
+        port,
+        process_request=make_health_handler(fps, replay),
+        max_size=2**23,
+    ):
         await asyncio.Future()
 
 
@@ -388,8 +652,34 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
     parser.add_argument("--fps", type=int, default=16)
+    parser.add_argument(
+        "--replay",
+        default=None,
+        help="Optional C414REC1 .msgpack recording from test_ws_client.py --record-msgpack",
+    )
+    parser.add_argument(
+        "--replay-pacing",
+        choices=["fps", "recorded"],
+        default="fps",
+        help="Replay pacing mode: constant --fps or original recorded timestamps",
+    )
+    parser.add_argument(
+        "--no-loop",
+        action="store_true",
+        help="Stop after replaying the recording once instead of looping",
+    )
     args = parser.parse_args()
-    asyncio.run(run_server(args.host, args.port, args.fps))
+    replay = load_replay_recording(args.replay) if args.replay else None
+    asyncio.run(
+        run_server(
+            args.host,
+            args.port,
+            args.fps,
+            replay=replay,
+            replay_pacing=args.replay_pacing,
+            replay_loop=not args.no_loop,
+        )
+    )
 
 
 if __name__ == "__main__":
