@@ -139,12 +139,26 @@ class RealtimeStreamingServer:
                         first_frame = msg.get("first_frame")
                         if first_frame is not None and not isinstance(first_frame, (bytes, bytearray)):
                             first_frame = None
-                        self.engine.configure_session(
-                            prompt=msg.get("prompt"),
-                            first_frame_bytes=bytes(first_frame) if first_frame else None,
-                            output_format=msg.get("realtime_output_format"),
-                            output_quality=msg.get("output_compression"),
-                        )
+                        try:
+                            self.engine.configure_session(
+                                prompt=msg.get("prompt"),
+                                first_frame_bytes=bytes(first_frame) if first_frame else None,
+                                output_format=msg.get("realtime_output_format"),
+                                output_quality=msg.get("output_compression"),
+                            )
+                        except ValueError as exc:
+                            log.warning("Rejected invalid init first_frame: %s", exc)
+                            await ws.send(
+                                msgspec.msgpack.encode(
+                                    {
+                                        "type": "error",
+                                        "code": "invalid_first_frame",
+                                        "message": str(exc),
+                                        "server_ts_ms": int(time.time() * 1000),
+                                    }
+                                )
+                            )
+                            continue
                         ready_msg = msgspec.msgpack.encode(
                             {
                                 "type": "ready",

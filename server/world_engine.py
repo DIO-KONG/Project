@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 import queue
 import sys
@@ -87,6 +88,56 @@ def _query_vram_gb() -> tuple[float, float]:
     except Exception:
         pass
     return 0.0, 0.0
+
+
+def compute_lingbot_output_size(
+    img_w: int,
+    img_h: int,
+    max_area: int = 480 * 832,
+    vae_stride: int = 8,
+    patch: int = 2,
+) -> tuple[int, int]:
+    """Mirror upstream `lingbot.play.live.output_size` latent alignment logic."""
+    ar = img_h / img_w
+    lat_h = round(math.sqrt(max_area * ar) // vae_stride // patch * patch)
+    lat_w = round(math.sqrt(max_area / ar) // vae_stride // patch * patch)
+    return lat_w * vae_stride, lat_h * vae_stride
+
+
+def validate_first_frame_16_9(
+    img_w: int,
+    img_h: int,
+    *,
+    max_area: int = 480 * 832,
+    expected_size: tuple[int, int] = (832, 464),
+) -> None:
+    """Enforce 16:9 first_frame aspect ratio so LingBot latent shape stays locked at 832x464."""
+    if img_w <= 0 or img_h <= 0:
+        raise ValueError(f"Invalid first_frame dimensions: {img_w}x{img_h}")
+    out_w, out_h = compute_lingbot_output_size(img_w, img_h, max_area=max_area)
+    ratio = img_w / img_h
+    if (out_w, out_h) != expected_size or abs(ratio - (16.0 / 9.0)) > 0.03:
+        raise ValueError(
+            f"first_frame must have a 16:9 aspect ratio resolving to "
+            f"{expected_size[0]}x{expected_size[1]}, got {img_w}x{img_h} "
+            f"(ratio={ratio:.4f}, would resolve to {out_w}x{out_h})"
+        )
+
+
+def validate_first_frame_bytes(
+    image_bytes: bytes,
+    *,
+    max_area: int = 480 * 832,
+    expected_size: tuple[int, int] = (832, 464),
+) -> tuple[int, int]:
+    """Decode image header from bytes and verify strict 16:9 / 832x464 compatibility."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            w, h = img.size
+    except Exception as exc:
+        raise ValueError(f"Invalid first_frame image bytes: {exc}") from exc
+    validate_first_frame_16_9(w, h, max_area=max_area, expected_size=expected_size)
+    return w, h
 
 
 def _make_default_pil_image(width: int, height: int) -> Image.Image:
@@ -197,7 +248,9 @@ class WorldEngine:
 
     def _load_initial_image(self) -> Image.Image:
         if self.cfg.default_image and os.path.isfile(self.cfg.default_image):
-            return Image.open(self.cfg.default_image).convert("RGB")
+            img = Image.open(self.cfg.default_image)
+            validate_first_frame_16_9(img.width, img.height, max_area=self.cfg.max_area)
+            return img.convert("RGB")
         example_img = Path(self.cfg.lingbot_repo) / "examples/03/image.jpg"
         if example_img.is_file():
             return Image.open(example_img).convert("RGB")
@@ -293,6 +346,8 @@ class WorldEngine:
         output_quality: int | None = None,
     ) -> None:
         """Apply client `init` settings and hot-switch the rollout without recompiling."""
+        if first_frame_bytes is not None:
+            validate_first_frame_bytes(first_frame_bytes, max_area=self.cfg.max_area)
         with self._state_lock:
             if output_format:
                 self._output_format = output_format.lower()

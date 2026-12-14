@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import msgspec.msgpack
 import numpy as np
 import websockets
 
-from server.recon_3d import ReconConfig, StreamingRecon3D, TemporalVoxelMap
+from server.recon_3d import MapUpdatePacket, ReconConfig, StreamingRecon3D, TemporalVoxelMap
 from server.world_engine import EngineConfig, WorldEngine
 from server.ws_server import RealtimeStreamingServer
 
@@ -89,3 +90,87 @@ async def _run_dual_stream() -> None:
 
     recon.close(timeout=5.0)
     engine.close(timeout=5.0)
+
+
+def test_pose_map_c2w_translation_scaled_by_d_ref() -> None:
+    recon = StreamingRecon3D(ReconConfig(backend="dry", emit_min_interval_s=0.0))
+    recon._vmap.d_ref = 2.0
+    captured: list[MapUpdatePacket] = []
+    recon.register_map_callback(captured.append)
+
+    pose_map = np.eye(4, dtype=np.float32)
+    pose_map[:3, :3] = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float32)
+    pose_map[:3, 3] = np.array([1.0, -0.5, 2.0], dtype=np.float32)
+    pose_orig = pose_map.copy()
+
+    recon._maybe_emit(chunk_id=1, pose_map=pose_map, nearest_norm=0.8, risk=0.0, recon_ms=10.0, force=True)
+
+    assert len(captured) == 1
+    assert np.allclose(pose_map, pose_orig)
+    emitted = np.asarray(captured[0].pose_map_c2w, dtype=np.float32)
+    assert np.allclose(emitted[:3, :3], pose_orig[:3, :3], atol=1e-5)
+    assert np.allclose(emitted[:3, 3], [0.5, -0.25, 1.0], atol=1e-5)
+
+
+def test_process_map2_buffers_prefix_rgbs_and_clears_on_reset() -> None:
+    H, W = 16, 16
+    K = np.array([[16.0, 0.0, W / 2.0], [0.0, 16.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def online(self, rgb_u8: np.ndarray, persistent: bool = True):
+            self.calls += 1
+            if self.calls < 3:
+                return None
+            poses = []
+            for offset_x in (0.0, 10.0, 20.0):
+                T = np.eye(4, dtype=np.float32)
+                T[0, 3] = offset_x
+                poses.append(T)
+            return {
+                "poses_c2w": poses,
+                "intrinsics": [K, K, K],
+                "depth": np.full((3, H, W, 1), 1.0, dtype=np.float32),
+                "depth_conf": np.full((3, H, W), 2.5, dtype=np.float32),
+            }
+
+        def close(self) -> None:
+            pass
+
+    recon = StreamingRecon3D(ReconConfig(backend="dry", min_voxel_hits=1, pixel_stride=4, emit_min_interval_s=0.0))
+    fake_stream = _FakeStream()
+    recon._model = SimpleNamespace(
+        config=SimpleNamespace(scale_frames=3),
+        create_stream=lambda: _FakeStream(),
+    )
+    recon._stream = fake_stream
+
+    captured: list[MapUpdatePacket] = []
+    recon.register_map_callback(captured.append)
+
+    red = np.broadcast_to(np.array([255, 0, 0], dtype=np.uint8), (H, W, 3)).copy()
+    green = np.broadcast_to(np.array([0, 255, 0], dtype=np.uint8), (H, W, 3)).copy()
+    blue = np.broadcast_to(np.array([0, 0, 255], dtype=np.uint8), (H, W, 3)).copy()
+
+    recon._process_map2(chunk_id=0, rgb_u8=red)
+    recon._process_map2(chunk_id=0, rgb_u8=green)
+    assert len(recon._pending_rgbs) == 2
+    assert len(captured) == 0
+
+    recon._process_map2(chunk_id=0, rgb_u8=blue)
+    assert len(recon._pending_rgbs) == 0
+    assert len(captured) == 1
+
+    unique_colors = {tuple(c) for c in captured[0].points_rgb}
+    assert (255, 0, 0) in unique_colors
+    assert (0, 255, 0) in unique_colors
+    assert (0, 0, 255) in unique_colors
+
+    # Pending buffer must also clear on world reset
+    recon._reset_stream_state()
+    recon._process_map2(chunk_id=1, rgb_u8=red)
+    assert len(recon._pending_rgbs) == 1
+    recon._reset_stream_state()
+    assert len(recon._pending_rgbs) == 0

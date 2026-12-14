@@ -21,6 +21,9 @@ Coordinate-Frame & Mathematical Derivations
          voxel_size = max(0.005, 0.015 * d_ref)
          d_min = 0.12 * d_ref,   d_max = 8.0 * d_ref
          forward safety cone: |X_c| < 0.25 * d_ref, |Y_c| < 0.20 * d_ref, Z_c > d_min.
+   - Both emitted `points_xyz` and `pose_map_c2w[:3, 3]` are normalized by `1 / d_ref`
+     (`T_map' = [R | t / d_ref]`, keeping `R` in SO(3) dimensionless) so client radar pose
+     and consensus point cloud share the exact same normalized coordinate scale.
    - Sky / cloud pixels automatically receive low confidence (C ~ 1.0) while solid structures
      receive C >= 1.5. Requiring `C >= conf_threshold` AND multi-view voxel hit count `hits >= 2`
      suppresses both sky floaters and VAE temporal flicker while tolerating mild loop drift.
@@ -213,6 +216,8 @@ class TemporalVoxelMap:
         for key, _ in items[:drop_n]:
             self._voxels.pop(key, None)
 
+    # TODO(wenhao): Overhaul collision sensing (near-clip wall detection, voxel consensus cone,
+    # temporal smoothing, ground separation) together with the 8-frame prefix recon PR.
     @staticmethod
     def _compute_collision_risk(nearest_dist_norm: float) -> float:
         # 0.0 when obstacle >= 0.32 * d_ref; ramps smoothly to 1.0 at <= 0.14 * d_ref
@@ -279,6 +284,7 @@ class StreamingRecon3D:
 
         self._frames_in_rollout = 0
         self._persistent_in_rollout = 0
+        self._pending_rgbs: list[np.ndarray] = []
         self._last_emit_ts = 0.0
         self._reset_flag = threading.Event()
         self.updates_emitted = 0
@@ -365,6 +371,7 @@ class StreamingRecon3D:
         self._vmap.clear()
         self._frames_in_rollout = 0
         self._persistent_in_rollout = 0
+        self._pending_rgbs.clear()
         if self._stream is not None:
             try:
                 self._stream.close()
@@ -426,6 +433,7 @@ class StreamingRecon3D:
         is_prefix = self._frames_in_rollout < prefix_n
         is_persistent = is_prefix or (self._persistent_in_rollout < self.cfg.max_persistent_keyframes)
 
+        self._pending_rgbs.append(rgb_u8)
         t0 = time.perf_counter()
         pred = self._stream.online(rgb_u8, persistent=is_persistent)
         if self._torch is not None:
@@ -439,6 +447,12 @@ class StreamingRecon3D:
             return
 
         n_out = len(pred["poses_c2w"])
+        if len(self._pending_rgbs) >= n_out:
+            batch_rgbs = self._pending_rgbs[-n_out:]
+        else:
+            batch_rgbs = [rgb_u8] * (n_out - len(self._pending_rgbs)) + self._pending_rgbs
+        self._pending_rgbs.clear()
+
         nearest_norm, risk = 1.0, 0.0
         last_T = np.eye(4, dtype=np.float32)
         for j in range(n_out):
@@ -446,7 +460,7 @@ class StreamingRecon3D:
             K = pred["intrinsics"][j]
             d = pred["depth"][j, :, :, 0]
             c = pred["depth_conf"][j]
-            nearest_norm, risk = self._vmap.integrate(d, c, rgb_u8, K, last_T)
+            nearest_norm, risk = self._vmap.integrate(d, c, batch_rgbs[j], K, last_T)
 
         self._maybe_emit(chunk_id, last_T, nearest_norm, risk, recon_ms, force=(n_out > 1))
 
@@ -466,11 +480,15 @@ class StreamingRecon3D:
         self._last_emit_ts = now
 
         xyz, rgb, explored_ratio, consensus_count = self._vmap.snapshot()
+        pose_scaled = np.asarray(pose_map, dtype=np.float32).copy()
+        d_scale = 1.0 / (self._vmap.d_ref or 1.0)
+        pose_scaled[:3, 3] *= d_scale
+
         pkt = MapUpdatePacket(
             chunk_id=chunk_id,
             points_xyz=xyz,
             points_rgb=rgb,
-            pose_map_c2w=np.asarray(pose_map, dtype=np.float32).tolist(),
+            pose_map_c2w=pose_scaled.tolist(),
             explored_ratio=explored_ratio,
             nearest_obstacle_dist=round(nearest_norm, 3),
             collision_risk=round(risk, 3),
