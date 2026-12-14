@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 import queue
 import sys
@@ -47,6 +48,7 @@ class EncodedFramePacket:
     encode_ms: float
     server_ts_ms: int
     vram_used_gb: float
+    ack_event_id: int = 0
     rgb_preview: np.ndarray | None = None  # optional hook for 3D recon / VLM sidecars
 
 
@@ -73,6 +75,12 @@ class EngineConfig:
     output_format: str = "webp"
     output_quality: int = 88
     dry_chunk_seconds: float = 0.25
+    enable_intro_sweep: bool = True
+    intro_sweep_latents: int = 4
+    intro_sweep_delta_xyz: tuple[float, float, float] = (0.35, 0.0, 0.15)
+    prefix_sample_indices: tuple[int, ...] = (0, 2, 4, 6, 8, 10, 12, 14)
+    use_raw_first_frame: bool = False
+    pause_when_idle: bool = False
 
 
 def _query_vram_gb() -> tuple[float, float]:
@@ -87,6 +95,56 @@ def _query_vram_gb() -> tuple[float, float]:
     except Exception:
         pass
     return 0.0, 0.0
+
+
+def compute_lingbot_output_size(
+    img_w: int,
+    img_h: int,
+    max_area: int = 480 * 832,
+    vae_stride: int = 8,
+    patch: int = 2,
+) -> tuple[int, int]:
+    """Mirror upstream `lingbot.play.live.output_size` latent alignment logic."""
+    ar = img_h / img_w
+    lat_h = round(math.sqrt(max_area * ar) // vae_stride // patch * patch)
+    lat_w = round(math.sqrt(max_area / ar) // vae_stride // patch * patch)
+    return lat_w * vae_stride, lat_h * vae_stride
+
+
+def validate_first_frame_16_9(
+    img_w: int,
+    img_h: int,
+    *,
+    max_area: int = 480 * 832,
+    expected_size: tuple[int, int] = (832, 464),
+) -> None:
+    """Enforce 16:9 first_frame aspect ratio so LingBot latent shape stays locked at 832x464."""
+    if img_w <= 0 or img_h <= 0:
+        raise ValueError(f"Invalid first_frame dimensions: {img_w}x{img_h}")
+    out_w, out_h = compute_lingbot_output_size(img_w, img_h, max_area=max_area)
+    ratio = img_w / img_h
+    if (out_w, out_h) != expected_size or abs(ratio - (16.0 / 9.0)) > 0.03:
+        raise ValueError(
+            f"first_frame must have a 16:9 aspect ratio resolving to "
+            f"{expected_size[0]}x{expected_size[1]}, got {img_w}x{img_h} "
+            f"(ratio={ratio:.4f}, would resolve to {out_w}x{out_h})"
+        )
+
+
+def validate_first_frame_bytes(
+    image_bytes: bytes,
+    *,
+    max_area: int = 480 * 832,
+    expected_size: tuple[int, int] = (832, 464),
+) -> tuple[int, int]:
+    """Decode image header from bytes and verify strict 16:9 / 832x464 compatibility."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            w, h = img.size
+    except Exception as exc:
+        raise ValueError(f"Invalid first_frame image bytes: {exc}") from exc
+    validate_first_frame_16_9(w, h, max_area=max_area, expected_size=expected_size)
+    return w, h
 
 
 def _make_default_pil_image(width: int, height: int) -> Image.Image:
@@ -170,6 +228,12 @@ class WorldEngine:
         self._base_img = self._active_img.copy()
         self._last_rgb: np.ndarray | None = None
         self._state_lock = threading.Lock()
+        self._prefix_indices_set = frozenset(config.prefix_sample_indices)
+        self._prefix_max_idx = max(config.prefix_sample_indices) if config.prefix_sample_indices else -1
+        self._rollout_first_frame_rgb: np.ndarray = np.asarray(
+            self._active_img.resize((self.width, self.height), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
 
         self._pending_gpu: queue.Queue = queue.Queue()
         self._encoder_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webp-enc")
@@ -179,6 +243,7 @@ class WorldEngine:
 
         self._closed = threading.Event()
         self._warm_ready = threading.Event()
+        self._client_active = threading.Event()
         self._running = False
         self._gen_thread: threading.Thread | None = None
         self._host_thread: threading.Thread | None = None
@@ -197,7 +262,9 @@ class WorldEngine:
 
     def _load_initial_image(self) -> Image.Image:
         if self.cfg.default_image and os.path.isfile(self.cfg.default_image):
-            return Image.open(self.cfg.default_image).convert("RGB")
+            img = Image.open(self.cfg.default_image)
+            validate_first_frame_16_9(img.width, img.height, max_area=self.cfg.max_area)
+            return img.convert("RGB")
         example_img = Path(self.cfg.lingbot_repo) / "examples/03/image.jpg"
         if example_img.is_file():
             return Image.open(example_img).convert("RGB")
@@ -223,6 +290,13 @@ class WorldEngine:
     def is_warm(self) -> bool:
         return self._warm_ready.is_set()
 
+    def set_client_active(self, active: bool) -> None:
+        """Mark whether at least one player session is active (wakes idle GPU loop)."""
+        if active:
+            self._client_active.set()
+        else:
+            self._client_active.clear()
+
     def build_and_start(self) -> None:
         """Build the persistent pipeline once and start the background generation/host loops."""
         if self._running:
@@ -243,6 +317,15 @@ class WorldEngine:
         self._pipe.frame_sink = self._sink
         self._pipe.pose_provider = self.control.make_pose_provider()
         self._pipe.chunk_gate = self._chunk_gate
+        with self._state_lock:
+            self._rollout_first_frame_rgb = np.asarray(
+                self._active_img.resize((self.width, self.height), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+        if self.cfg.enable_intro_sweep:
+            self.control.arm_intro_sweep(
+                self.cfg.intro_sweep_latents, self.cfg.intro_sweep_delta_xyz
+            )
 
         self._running = True
         self._host_thread = threading.Thread(target=self._host_loop, name="world-host", daemon=True)
@@ -293,6 +376,8 @@ class WorldEngine:
         output_quality: int | None = None,
     ) -> None:
         """Apply client `init` settings and hot-switch the rollout without recompiling."""
+        if first_frame_bytes is not None:
+            validate_first_frame_bytes(first_frame_bytes, max_area=self.cfg.max_area)
         with self._state_lock:
             if output_format:
                 self._output_format = output_format.lower()
@@ -305,6 +390,8 @@ class WorldEngine:
             preserve_last_frame=False,
             reason="client_init",
         )
+        if self.cfg.pause_when_idle:
+            self._client_active.set()
 
     def update_dynamic_prompt(self, prompt: str) -> None:
         """Seamless mid-session prompt intervention anchored on the player's latest generated frame."""
@@ -340,6 +427,10 @@ class WorldEngine:
                 self._active_img = Image.fromarray(self._last_rgb, mode="RGB")
             else:
                 self._active_img = self._base_img.copy()
+            self._rollout_first_frame_rgb = np.asarray(
+                self._active_img.resize((self.width, self.height), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
 
             if sw.prompt:
                 self._active_prompt = sw.prompt
@@ -348,6 +439,10 @@ class WorldEngine:
             self._active_gen_id = self._expected_gen_id
         if not sw.preserve_last_frame:
             self.control.reset_pose()
+            if self.cfg.enable_intro_sweep:
+                self.control.arm_intro_sweep(
+                    self.cfg.intro_sweep_latents, self.cfg.intro_sweep_delta_xyz
+                )
         for rcb in self._reset_callbacks:
             try:
                 rcb(not sw.preserve_last_frame)
@@ -365,10 +460,27 @@ class WorldEngine:
             raise self._reset_exc_cls("engine_closed")
         if self.control.has_pending_switch() and chunk_id > 0:
             raise self._reset_exc_cls("pending_switch")
+        if (
+            self.cfg.pause_when_idle
+            and self._warm_ready.is_set()
+            and not self._client_active.is_set()
+            and chunk_id > 0
+        ):
+            raise self._reset_exc_cls("idle_pause")
 
     def _gen_loop(self) -> None:
         try:
             while not self._closed.is_set():
+                if (
+                    self.cfg.pause_when_idle
+                    and self._warm_ready.is_set()
+                    and not self._client_active.is_set()
+                ):
+                    log.info("WorldEngine warm & idle (0 clients); pausing GPU generation until client init")
+                    while not self._closed.is_set() and not self._client_active.is_set():
+                        self._client_active.wait(timeout=0.25)
+                    if self._closed.is_set():
+                        break
                 self._apply_pending_switch()
                 with self._state_lock:
                     prompt = self._active_prompt
@@ -404,6 +516,7 @@ class WorldEngine:
         self._rollout_chunks = max(self._rollout_chunks, chunk_id + 1)
         global_chunk_id = self._chunk_base + chunk_id
         gen_id = self._active_gen_id
+        latent_c2ws, ack_eid = self.control.get_chunk_pose_meta(chunk_id)
 
         if self._torch is not None and hasattr(fr, "is_cuda") and fr.is_cuda:
             torch = self._torch
@@ -413,12 +526,16 @@ class WorldEngine:
                 host_buf.copy_(u8, non_blocking=True)
                 ev = torch.cuda.Event()
                 ev.record(stream)
-            self._pending_gpu.put((gen_id, global_chunk_id, chunk_id, host_buf, ev, chunk_gen_start, frame_offset))
+            self._pending_gpu.put(
+                (gen_id, global_chunk_id, chunk_id, host_buf, ev, chunk_gen_start, frame_offset, latent_c2ws, ack_eid)
+            )
         else:
             # Dry / CPU tensor or numpy array [C, F, H, W] in [-1, 1]
             arr = fr.detach().cpu().numpy() if hasattr(fr, "detach") else np.asarray(fr)
             u8 = np.clip(np.round((np.transpose(arr, (1, 2, 3, 0)) + 1.0) * 127.5), 0, 255).astype(np.uint8)
-            self._pending_gpu.put((gen_id, global_chunk_id, chunk_id, u8, None, chunk_gen_start, frame_offset))
+            self._pending_gpu.put(
+                (gen_id, global_chunk_id, chunk_id, u8, None, chunk_gen_start, frame_offset, latent_c2ws, ack_eid)
+            )
 
     def _host_loop(self) -> None:
         warm_target = max(6, 18 // self.cfg.chunk_size + 2)
@@ -426,7 +543,7 @@ class WorldEngine:
             item = self._pending_gpu.get()
             if item is None:
                 break
-            gen_id, global_chunk_id, rollout_chunk_id, buf, ev, t0, off = item
+            gen_id, global_chunk_id, rollout_chunk_id, buf, ev, t0, off, latent_c2ws, ack_eid = item
             if ev is not None:
                 ev.synchronize()
                 rgb_batch = buf.numpy()
@@ -441,6 +558,9 @@ class WorldEngine:
                     self._warm_ready.set()
                     log.info("WorldEngine warm-up completed at chunk %d", global_chunk_id)
 
+            if self.cfg.pause_when_idle and not self._client_active.is_set():
+                continue
+
             # Drop stale in-flight chunks belonging to a superseded rollout so neither the
             # client nor LingBot-Map 2.0 sees a teleportation scene cut after init/reset.
             with self._state_lock:
@@ -454,20 +574,41 @@ class WorldEngine:
 
             alloc_gb, peak_gb = _query_vram_gb()
             self.peak_vram_gb = max(self.peak_vram_gb, peak_gb)
-            pose_c2w = self.control.get_current_pose_c2w()
+            fallback_pose = self.control.get_current_pose_c2w()
 
-            # Feed 3D sidecar: burst 8 frames across chunk 0 (every 2nd frame) for fast
-            # LingBot-Map 2.0 prefix init, then 1 keyframe/chunk (~1.2 Hz) in steady state.
+            def _pose_for_frame(fidx: int) -> list[list[float]]:
+                if not latent_c2ws:
+                    return fallback_pose
+                if rollout_chunk_id == 0:
+                    lidx = 0 if fidx == 0 else (fidx - 1) // 4 + 1
+                else:
+                    lidx = fidx // 4
+                return latent_c2ws[min(len(latent_c2ws) - 1, max(0, lidx))]
+
+            # Feed 3D sidecar: collect exact 8 uniformly spaced prefix frames across the 1s
+            # intro sweep (rollout indices 0,2,...,14 regardless of chunk_size), then 1 kf/chunk.
             if self._chunk_3d_callbacks:
+                chunk0_frames = 4 * (self.cfg.chunk_size - 1) + 1
+                base_ridx = (
+                    0
+                    if rollout_chunk_id == 0
+                    else chunk0_frames + (rollout_chunk_id - 1) * self.frames_per_chunk
+                )
                 for i in range(len(rgb_batch)):
                     fidx = off + i
-                    is_init_burst = (rollout_chunk_id == 0 and fidx % 2 == 0)
-                    is_steady_kf = (rollout_chunk_id >= 1 and fidx == 0)
-                    if is_init_burst or is_steady_kf:
-                        kf = rgb_batch[i].copy()
+                    rollout_frame_idx = base_ridx + fidx
+                    is_init_prefix = rollout_frame_idx in self._prefix_indices_set
+                    is_steady_kf = rollout_frame_idx > self._prefix_max_idx and fidx == 0
+                    if is_init_prefix or is_steady_kf:
+                        if rollout_frame_idx == 0 and self.cfg.use_raw_first_frame:
+                            with self._state_lock:
+                                kf = self._rollout_first_frame_rgb.copy()
+                        else:
+                            kf = rgb_batch[i].copy()
+                        pose_f = _pose_for_frame(fidx)
                         for cb3d in self._chunk_3d_callbacks:
                             try:
-                                cb3d(global_chunk_id, rollout_chunk_id, fidx, kf, pose_c2w)
+                                cb3d(global_chunk_id, rollout_chunk_id, fidx, kf, pose_f)
                             except Exception:
                                 log.exception("3D callback error")
 
@@ -475,17 +616,19 @@ class WorldEngine:
             futures = [self._encoder_pool.submit(_encode_rgb, rgb_batch[i], fmt, quality) for i in range(len(rgb_batch))]
             for i, fut in enumerate(futures):
                 img_bytes, encode_ms = fut.result()
+                fidx = off + i
                 pkt = EncodedFramePacket(
                     chunk_id=global_chunk_id,
-                    frame_idx_in_chunk=off + i,
-                    frame_id=global_chunk_id * self.frames_per_chunk + off + i,
+                    frame_idx_in_chunk=fidx,
+                    frame_id=global_chunk_id * self.frames_per_chunk + fidx,
                     fmt=fmt,
                     image_bytes=img_bytes,
-                    pose_c2w=pose_c2w,
+                    pose_c2w=_pose_for_frame(fidx),
                     chunk_gen_ms=round(self._last_chunk_gen_ms, 2),
                     encode_ms=round(encode_ms, 2),
                     server_ts_ms=int(time.time() * 1000),
                     vram_used_gb=alloc_gb,
+                    ack_event_id=ack_eid,
                 )
                 self.total_frames_emitted += 1
                 for cb in self._frame_callbacks:
@@ -496,6 +639,7 @@ class WorldEngine:
 
     def close(self, timeout: float = 10.0) -> None:
         self._closed.set()
+        self._client_active.set()
         if self._gen_thread is not None:
             self._gen_thread.join(timeout)
         if self._host_thread is not None:

@@ -1,7 +1,8 @@
-"""Offline Mock Streaming Server implementing docs/protocol.md (v0.1).
+"""Offline Mock Streaming Server implementing docs/protocol.md (v0.2).
 
 Allows teammates to build and test the 60 FPS CG frontend, SE(3) camera kinematics,
 ring buffer, GLSL shaders, and 3D radar HUD with ZERO Colab compute-unit cost.
+Schema matches live `server/ws_server.py` (`ready`, `frame`, `map_update`, `game_state`).
 
 Usage:
     ./.venv/bin/python scripts/mock_server.py --host 127.0.0.1 --port 30000 --fps 16
@@ -29,9 +30,10 @@ class MockWorldState:
     fps: int = 16
     chunk_frames: int = 16
     output_format: str = "webp"
-    output_quality: int = 85
+    output_quality: int = 88
     enable_3d_map: bool = True
     prompt: str = "Mock alien ruins under starlight"
+    last_event_id: int = 0
     # Simple synthetic 2D/3D camera state (x, z, yaw_rad, pitch_rad)
     x: float = 0.0
     z: float = 0.0
@@ -44,6 +46,45 @@ class MockWorldState:
     artifacts_total: int = 3
     active_event: str = "Mock stream online"
     start_ts: float = field(default_factory=time.monotonic)
+
+
+def compute_lingbot_output_size(
+    img_w: int,
+    img_h: int,
+    max_area: int = 480 * 832,
+    vae_stride: int = 8,
+    patch: int = 2,
+) -> tuple[int, int]:
+    """Mirror `server.world_engine.compute_lingbot_output_size` latent alignment logic."""
+    ar = img_h / img_w
+    lat_h = round(math.sqrt(max_area * ar) // vae_stride // patch * patch)
+    lat_w = round(math.sqrt(max_area / ar) // vae_stride // patch * patch)
+    return lat_w * vae_stride, lat_h * vae_stride
+
+
+def validate_first_frame_bytes(
+    image_bytes: bytes,
+    *,
+    max_area: int = 480 * 832,
+    expected_size: tuple[int, int] = (832, 464),
+) -> tuple[int, int]:
+    """Verify uploaded first_frame bytes resolve cleanly to strict 16:9 / 832x464."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            w, h = img.size
+    except Exception as exc:
+        raise ValueError(f"Invalid first_frame image bytes: {exc}") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid first_frame dimensions: {w}x{h}")
+    out_w, out_h = compute_lingbot_output_size(w, h, max_area=max_area)
+    ratio = w / h
+    if (out_w, out_h) != expected_size or abs(ratio - (16.0 / 9.0)) > 0.03:
+        raise ValueError(
+            f"first_frame must have a 16:9 aspect ratio resolving to "
+            f"{expected_size[0]}x{expected_size[1]}, got {w}x{h} "
+            f"(ratio={ratio:.4f}, would resolve to {out_w}x{out_h})"
+        )
+    return w, h
 
 
 def build_pose_c2w(state: MockWorldState) -> list[list[float]]:
@@ -88,7 +129,7 @@ def step_camera(state: MockWorldState, dt: float) -> None:
 
 
 def render_mock_frame(state: MockWorldState, frame_id: int) -> tuple[bytes, float]:
-    """Render a lightweight synthetic 832x480 perspective grid responding to yaw/pitch/position."""
+    """Render a lightweight synthetic 832x464 perspective grid responding to yaw/pitch/position."""
     t0 = time.perf_counter()
     w, h = state.width, state.height
     horizon = int(h * (0.48 + 0.35 * state.pitch))
@@ -135,31 +176,40 @@ def render_mock_frame(state: MockWorldState, frame_id: int) -> tuple[bytes, floa
 
 
 def build_mock_map_update(state: MockWorldState, chunk_id: int) -> dict[str, Any]:
-    """Generate a synthetic 3D point cloud ring + obstacle proximity metric."""
+    """Generate a v0.2 protocol-aligned synthetic 3D point cloud + obstacle risk packet."""
+    t0 = time.perf_counter()
     rng = np.random.default_rng(seed=chunk_id + 1337)
     n_pts = 512
+    d_ref = 1.0
     angles = rng.uniform(0.0, 2.0 * math.pi, size=n_pts)
-    radii = rng.uniform(1.8, 12.0, size=n_pts)
+    radii = rng.uniform(0.18, 2.4, size=n_pts)
     xs = state.x + radii * np.cos(angles)
-    ys = rng.uniform(-1.2, 1.8, size=n_pts)
+    ys = rng.uniform(-0.35, 0.45, size=n_pts)
     zs = state.z + radii * np.sin(angles)
-    pts = np.stack([xs, ys, zs], axis=-1).astype(np.float32)
+    pts = np.stack([xs, ys, zs], axis=-1)
 
-    colors = np.zeros((n_pts, 3), dtype=np.uint8)
-    colors[:, 0] = np.clip((1.0 - radii / 12.0) * 255, 40, 255).astype(np.uint8)
+    colors = np.zeros((n_pts, 3), dtype=np.int32)
+    colors[:, 0] = np.clip((1.0 - radii / 2.4) * 255, 40, 255).astype(np.int32)
     colors[:, 1] = 190
-    colors[:, 2] = np.clip((radii / 12.0) * 255, 60, 255).astype(np.uint8)
+    colors[:, 2] = np.clip((radii / 2.4) * 255, 60, 255).astype(np.int32)
 
-    min_dist = float(np.min(radii))
+    nearest_norm = float(np.percentile(radii, 5))
+    collision_risk = float(np.clip((0.32 - nearest_norm) / 0.18, 0.0, 1.0))
     explored = min(1.0, 0.08 + chunk_id * 0.015)
+    recon_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "type": "map_update",
         "chunk_id": chunk_id,
-        "min_obstacle_dist_m": round(min_dist, 2),
-        "collision_warning": min_dist < 2.1,
-        "explored_ratio": round(explored, 3),
-        "points_xyz_f32": pts.tobytes(),
-        "points_rgb_u8": colors.tobytes(),
+        "points_xyz": np.round(pts, 3).tolist(),
+        "points_rgb": colors.tolist(),
+        "pose_map_c2w": build_pose_c2w(state),
+        "explored_ratio": round(explored, 4),
+        "nearest_obstacle_dist": round(nearest_norm, 3),
+        "collision_risk": round(collision_risk, 3),
+        "d_ref": d_ref,
+        "total_voxels": n_pts * 2,
+        "consensus_points": n_pts,
+        "recon_ms": round(recon_ms, 2),
         "server_ts_ms": int(time.time() * 1000),
     }
 
@@ -199,6 +249,22 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                 msg = msgspec.msgpack.decode(raw)
                 mtype = msg.get("type")
                 if mtype == "init":
+                    first_frame = msg.get("first_frame")
+                    if isinstance(first_frame, (bytes, bytearray)) and len(first_frame) > 0:
+                        try:
+                            validate_first_frame_bytes(bytes(first_frame))
+                        except ValueError as exc:
+                            await ws.send(
+                                msgspec.msgpack.encode(
+                                    {
+                                        "type": "error",
+                                        "code": "invalid_first_frame",
+                                        "message": str(exc),
+                                        "server_ts_ms": int(time.time() * 1000),
+                                    }
+                                )
+                            )
+                            continue
                     size = str(msg.get("size", "832x464")).split("x")
                     if len(size) == 2:
                         state.width, state.height = int(size[0]), int(size[1])
@@ -206,7 +272,7 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                     state.chunk_frames = int(msg.get("num_frames", 16))
                     state.prompt = str(msg.get("prompt", state.prompt))
                     state.output_format = str(msg.get("realtime_output_format", "webp"))
-                    state.output_quality = int(msg.get("output_compression", 85))
+                    state.output_quality = int(msg.get("output_compression", 88))
                     state.enable_3d_map = bool(msg.get("enable_3d_map", True))
                     state.start_ts = time.monotonic()
                     await ws.send(
@@ -214,38 +280,45 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                             {
                                 "type": "ready",
                                 "engine": "mock",
+                                "recon_backend": "mock" if state.enable_3d_map else "none",
                                 "width": state.width,
                                 "height": state.height,
                                 "fps": state.fps,
                                 "chunk_frames": state.chunk_frames,
+                                "warm": True,
                                 "server_ts_ms": int(time.time() * 1000),
                             }
                         )
                     )
                     initialized.set()
                 elif mtype == "event":
-                    kind = msg.get("kind")
-                    payload = msg.get("payload", {})
-                    if kind == "camera_actions":
-                        transitions = payload.get("transitions", [])
-                        if transitions:
-                            state.active_keys = {str(k).upper() for k in transitions[-1].get("actions", [])}
-                    elif kind == "composite_input":
-                        if "prompt" in payload and payload["prompt"]:
-                            state.prompt = str(payload["prompt"])
-                            state.active_event = f"Prompt updated: {state.prompt[:48]}"
-                        if "ability" in payload and payload["ability"] == "radar_pulse":
-                            state.score += 100
-                            state.active_event = "Radar pulse emitted (+100)"
-                        cam = payload.get("camera_actions")
-                        if cam and isinstance(cam, list) and cam[-1]:
-                            state.active_keys = {str(k).upper() for k in cam[-1]}
-                    elif kind == "se3_pose":
-                        poses = payload.get("poses_c2w")
-                        if poses and len(poses) > 0:
-                            last = poses[-1]
-                            state.x = float(last[0][3])
-                            state.z = float(last[2][3])
+                    try:
+                        if "event_id" in msg and msg["event_id"] is not None:
+                            state.last_event_id = int(msg["event_id"])
+                        kind = msg.get("kind")
+                        payload = msg.get("payload", {})
+                        if kind == "camera_actions":
+                            transitions = payload.get("transitions", [])
+                            if transitions:
+                                state.active_keys = {str(k).upper() for k in transitions[-1].get("actions", [])}
+                        elif kind == "composite_input":
+                            if "prompt" in payload and payload["prompt"]:
+                                state.prompt = str(payload["prompt"])
+                                state.active_event = f"Prompt updated: {state.prompt[:48]}"
+                            if "ability" in payload and payload["ability"] == "radar_pulse":
+                                state.score += 100
+                                state.active_event = "Radar pulse emitted (+100)"
+                            cam = payload.get("camera_actions")
+                            if cam and isinstance(cam, list) and cam[-1]:
+                                state.active_keys = {str(k).upper() for k in cam[-1]}
+                        elif kind == "se3_pose":
+                            poses = payload.get("poses_c2w")
+                            if poses and len(poses) > 0:
+                                last = poses[-1]
+                                state.x = float(last[0][3])
+                                state.z = float(last[2][3])
+                    except (ValueError, TypeError, IndexError, KeyError):
+                        pass
                 elif mtype == "reset":
                     state.x = state.z = state.yaw = state.pitch = 0.0
                     state.hp = 100
@@ -279,6 +352,7 @@ async def handle_client(ws: websockets.ServerConnection, default_fps: int) -> No
                 "format": state.output_format,
                 "image_bytes": img_bytes,
                 "pose_c2w": build_pose_c2w(state),
+                "ack_event_id": state.last_event_id,
                 "telemetry": {
                     "chunk_gen_ms": 960.0,
                     "encode_ms": round(encode_ms, 2),
@@ -310,7 +384,7 @@ async def run_server(host: str, port: int, fps: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Offline Mock Server for CSC4140 protocol v0.1")
+    parser = argparse.ArgumentParser(description="Offline Mock Server for CSC4140 protocol v0.2")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
     parser.add_argument("--fps", type=int, default=16)

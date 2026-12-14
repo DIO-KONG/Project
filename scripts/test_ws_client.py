@@ -1,9 +1,9 @@
-"""End-to-end WebSocket + MessagePack benchmark & smoke-test client (docs/protocol.md v0.1).
+"""End-to-end WebSocket + MessagePack benchmark & smoke-test client (docs/protocol.md v0.2).
 
 Works identically against:
   - `scripts/mock_server.py`
   - `server/ws_server.py --backend dry`
-  - Real Colab G4 `server/ws_server.py --backend lingbot` over `./scripts/tunnel_g4.sh`
+  - Real Colab G4 `server/ws_server.py --backend lingbot` over Cloudflare Named Tunnel (`wss://colab.diokong.com/v1/realtime_video/generate`)
 
 Usage:
     ./.venv/bin/python scripts/test_ws_client.py --frames 64 --test-reset
@@ -29,7 +29,7 @@ async def run_probe(
     out_path: str | None,
     first_frame_timeout: float = 360.0,
     fmt: str = "webp",
-    quality: int = 75,
+    quality: int = 88,
 ) -> dict:
     t_connect = time.monotonic()
     ttff_ms: float | None = None
@@ -41,8 +41,10 @@ async def run_probe(
     map_updates = 0
     map_recon_ms: list[float] = []
     last_map_summary: dict | None = None
+    last_ack_event_id: int | None = None
     last_frame_ts: float | None = None
     reset_sent_ts: float | None = None
+    reset_sent_chunk_id: int | None = None
     reset_latency_ms: float | None = None
     engine_name = "unknown"
     width = height = 0
@@ -111,7 +113,10 @@ async def run_probe(
             last_frame_ts = now
 
             if reset_sent_ts is not None and reset_latency_ms is None and msg.get("frame_idx_in_chunk") == 0:
-                reset_latency_ms = (now - reset_sent_ts) * 1000.0
+                if reset_sent_chunk_id is None or int(msg.get("chunk_id", -1)) > reset_sent_chunk_id:
+                    reset_latency_ms = (now - reset_sent_ts) * 1000.0
+            if msg.get("ack_event_id") is not None:
+                last_ack_event_id = int(msg["ack_event_id"])
 
             tel = msg.get("telemetry") or {}
             if tel.get("chunk_gen_ms", 0) > 0:
@@ -139,6 +144,7 @@ async def run_probe(
                 )
             elif test_reset and received == max(8, target_frames // 2):
                 reset_sent_ts = time.monotonic()
+                reset_sent_chunk_id = int(msg.get("chunk_id", -1))
                 await ws.send(msgspec.msgpack.encode({"type": "reset", "event_id": 2, "reason": "probe_reset"}))
 
     total_s = max(1e-6, (last_frame_ts or time.monotonic()) - t_connect)
@@ -166,6 +172,7 @@ async def run_probe(
         "bandwidth_mbps": round(statistics.mean(frame_sizes_kb) * eff_fps * 8 / 1024.0, 2) if frame_sizes_kb else None,
         "vram_max_gb": round(max(vram_samples), 2) if vram_samples else None,
         "reset_latency_ms": round(reset_latency_ms, 2) if reset_latency_ms is not None else None,
+        "last_ack_event_id": last_ack_event_id,
         "map_updates_received": map_updates,
         "map_recon_p50_ms": round(statistics.median(map_recon_ms), 2) if map_recon_ms else None,
         "last_map_summary": last_map_summary,
@@ -186,7 +193,7 @@ def main() -> None:
     p.add_argument("--test-reset", action="store_true")
     p.add_argument("--first-frame-timeout", type=float, default=360.0)
     p.add_argument("--format", choices=["webp", "jpeg"], default="webp")
-    p.add_argument("--quality", type=int, default=75)
+    p.add_argument("--quality", type=int, default=88)
     p.add_argument("--out", default=None)
     args = p.parse_args()
     asyncio.run(

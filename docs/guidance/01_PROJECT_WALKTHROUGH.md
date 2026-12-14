@@ -25,8 +25,8 @@
 | 评分维度 | 权重 | 官方考核重点 | 本团队满分解法 |
 | :--- | :---: | :--- | :--- |
 | **1. 实时流式管线与稳定性** | **30%** | 成功部署 `1.3b-causal-fast` + 异步帧缓冲；连续交互游玩 **≥2 分钟** 无 OOM、无 UI 卡死；操控响应灵敏 | Colab G4 (`sm_120`, 96GB) 跑 `lingbot-world-v2-realtime` 16+ FPS 核心 + WebSocket 推流 + 本地 Ring Buffer/Frame Pacer，实测稳定运行 3~5 分钟 |
-| **2. CG 技术集成深度** | **25%** | $SE(3)$ 相机运动学、混合 3D 光栅化前景 + 神经背景合成、自定义 GLSL 后处理 Shader、Homography/光流延迟掩盖、或 3D 深度/点云重建 | **四合一高密度 CG 栈**：① 显式 $SE(3)$ 弹簧阻尼相机物理；② 客户端 2D Homography 鼠标转头即时延迟掩盖；③ Three.js/ModernGL 60 FPS 3D 探测器/机甲座舱前景 Alpha 合成 + GLSL 扫描/受击/色差 Shader；④ 实时 3D 点云投影小地图 |
-| **3. 游戏设计、创意与状态闭环** | **25%** | 超越自由漫游；清晰的目标、交互反馈、UI/HUD 打磨、自动化状态判定（VLM 裁判 / 动态 Prompt 导演 / 解谜推进） | 设计明确任务闭环（见第六节选题）：如“异星/废墟 3D 勘探与异常逃生”，含碰撞扣血、扫描采集目标、VLM/CLIP 自动判定发现遗物/触发危险、动态 Prompt 天气/事件干预、胜负结算与 `R` 键一键重置 |
+| **2. CG 技术集成深度** | **25%** | $SE(3)$ 相机运动学、混合 3D 光栅化前景 + 神经背景合成、自定义 GLSL 后处理 Shader、Homography/光流延迟掩盖、或 3D 深度/点云重建 | **方向参考（具体选型由线 B 自主决定）**：① 显式 $SE(3)$ 相机物理；② 相机空间 3D 前景光栅化（如机甲座舱/仪器）+ 自定义光照与实时背景光色耦合；③ 2D Homography 延迟掩盖 + 轻量 GLSL 空间清晰化（如 AMD CAS）；④ 消费 `LingBot-Map 2.0` 的独立 3D 点云视口 |
+| **3. 游戏设计、创意与状态闭环** | **25%** | 超越自由漫游；清晰的目标、交互反馈、UI/HUD 打磨、自动化状态判定（VLM 裁判 / 动态 Prompt 导演 / 解谜推进） | **方向参考（具体题材与规则由线 C 自主决定）**：基于实时 3D 探索率 + 容错软碰撞护盾消耗 + 扫描/VLM 判定 + 动态 Prompt 世界演变 + 胜负结算与 `R` 键 `< 1 s` 热重置构建完整闭环 |
 | **4. 技术报告、Profiling 与现场答辩** | **20%** | 首块延迟、稳态 FPS、峰值 VRAM 严谨实测表格；清晰架构图；流畅 Live Demo；答辩口试准确推导 | 提前做真实消融（步数/分辨率/插帧/KV 窗口/是否开 3D 重建）并记录时间戳日志；全员背熟 $SE(3)$、针孔投影、Homography、GLSL 与异步队列架构 |
 | **5. Bonus 技术创新** | **+10%** | (a) 自定义 Kernel/量化加速；**(b) 耦合 `LingBot-Map` 实现 3D 碰撞感知导航**；(c) 多模态控制（语音/姿态/VR） | **直取 (b) 项 Bonus**：借你 VGGT/DA3/主动建图经验，利用 G4 96GB 剩余 65GB 显存，同卡部署 `LingBot-Map` 流式 3D 重建，驱动**实时碰撞预警 + 3D 点云/体素探索小地图**！ |
 
@@ -75,36 +75,35 @@
 | **动态 Prompt** | 需小改 `LiveSource` 支持重编码 T5 | 原生支持 `composite_input` | 原生支持但速度慢 | 在 G4 端保留 T5（96GB 显存充裕），支持热更新 Prompt Embedding |
 | **3D 重建耦合** | 需自行挂载 `frame_sink` | 需在服务端或客户端旁路挂载 | 官方搭配 `LingBot-Map` | 在 `LiveSource` 的 `frame_sink` 回调中直接把 GPU/Host 帧送入同卡 `LingBot-Map` |
 
-### 推荐系统总体架构图
+### 推荐系统总体架构图（方向参考，详见 `05_ARCHITECTURE_DECISION_RECORD.md`）
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
 │                Google Colab G4 (RTX PRO 6000 Blackwell, 96 GB)             │
 │                                                                            │
-│  [1] World Engine (~27 GB VRAM)        [2] 3D Perception Sidecar (~8 GB)   │
-│   lingbot-world-v2-realtime (sm_120)    LingBot-Map (Streaming 3D Recon)   │
-│   - FP8 DiT + SageAttention 2.2         - 接收每块关键帧 (stride 2~4)       │
-│   - FP16 Chunked VAE (DECODE_FIRST)     - 输出稀疏 3D 点云 + 深度 + 碰撞距离 │
-│   - pose_provider 接收 SE(3) + Prompt   - (可选) 轻量 CLIP/VLM 裁判 (~4 GB) │
+│  [1] World Engine (~18-20 FPS)         [2] 3D Perception Sidecar (~97ms/f) │
+│   lingbot-world-v2-realtime (sm_120)    LingBot-Map 2.0 (Streaming Recon)  │
+│   - FP8 DiT + SageAttention 2.2         - 1s 校准8帧前缀 + 3级 persistent 门控│
+│   - FP16 Chunked VAE (832x464)          - 输出体素投票 3D 点云 + T_map      │
+│   - pose_provider 接收 SE(3) + Prompt   - 输出碰撞风险 + 探索覆盖率          │
 │                     │                                    │                 │
 │                     └──────────┬─────────────────────────┘                 │
 │                                ▼                                           │
 │                 [3] Async WebSocket Server (:30000)                        │
-│                  MessagePack: {webp_frames, chunk_ms, pts_xyz_rgb,         │
-│                                min_obstacle_dist, vlm_event, server_ts}    │
+│                  MessagePack v0.2: frame (WebP+遥测) + map_update (3D点云)  │
 └────────────────────────────────┬───────────────────────────────────────────┘
-                                 │  SSH Port Forward Tunnel
-                                 │  (`colab ssh --proxy-mode` + `-L 30000:127.0.0.1:30000`)
+                                 │  Cloudflare Named Tunnel (WSS, ~6.2-6.8 Mbps)
+                                 │  wss://colab.diokong.com/v1/realtime_video/generate
 ┌────────────────────────────────▼───────────────────────────────────────────┐
-│              本地 Debian 13 (RTX 4070 8GB) / 队友笔记本 (60 FPS)            │
+│        本地浏览器 60 FPS 混合前端 (client/, WebGL2 + Three.js + Vite + TS)  │
 │                                                                            │
-│  [4] Async Ring Buffer & Frame Pacer   [5] Client-Side CG & Latency Hiding │
-│   - 独立网络接收线程 + 有界环形队列      - 鼠标转头即时 2D Homography Warping│
-│   - 稳态 16→60 Hz 帧节拍与丢帧统计       - Three.js / ModernGL 3D 前景合成  │
-│                                         - 自定义 GLSL 后处理 Shader        │
-│  [6] SE(3) Camera Kinematics           [7] Closed-Loop Game & Debug HUD    │
-│   - 弹簧阻尼速度 / 跳跃抛物线 / 碰撞回弹  - 3D 点云雷达小地图 + 障碍告警      │
-│   - 动态 FOV / 受击镜头震动              - 目标/HP/得分/胜负/R键重置/FPS HUD │
+│  [4] 异步背景层 (2三角形全屏Quad)       [5] 相机空间 3D 前景 & Shader 方向  │
+│   - 独立接收解包 + 有界环形缓冲          - 相机绑定 3D 前景 (避免背景世界系穿帮)│
+│   - 背景纹理按原生 16-20 FPS 更新        - 可选: 帧光色耦合光照 / Homography / │
+│   - 不阻塞 60 Hz 渲染循环                - 可选: 轻量 GLSL 空间清晰化 (如 CAS) │
+│  [6] 唯一显式 3D 视口 (map_update)     [7] 闭环游戏状态 & 强制性能 HUD      │
+│   - 直接用 LingBot-Map 2.0 坐标系绘制    - 软碰撞护盾预警 / 探索率 / 扫描交互 │
+│   - 3D 彩色点云 + 视锥体 + 轨迹          - 胜负结算 / R键热重置 / 实时遥测 HUD │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -112,21 +111,16 @@
 
 ---
 
-## 五、结合你 VGGT/DA3/主动建图背景的推荐选题
+## 五、高可行性选题方向参考（仅定方向，具体游戏设计与 CG 算法由团队讨论决定）
 
-综合你们 3 人团队、10 天工期以及你在 3D 重建与主动建图上的先发优势，强烈推荐以下方案（将官方 Direction #2、#3、#4 与 Bonus (b) 有机融合）：
+> **说明**：以下仅作为一个高可行性的参考范例（避免在神经背景里放世界系 3D 物体导致滑步与遮挡灾难），**不限制具体题材、美术风格、前景造型或前端 CG 算法选型**；详细技术边界见 [`05_ARCHITECTURE_DECISION_RECORD.md`](./05_ARCHITECTURE_DECISION_RECORD.md)。
 
-### 推荐主题：**《Aether Recon / 神经异星勘探：3D 感知闭环探索游戏》**
-- **核心玩法闭环**：
-  1. 玩家驾驶一艘第一人称**深空/异星全息勘探艇（或手持 3D 扫描仪的探险家）**，进入由自定义 `first_frame`（Blender 渲染或精调概念图）生成的未知遗迹/峡谷世界。
-  2. **实时 3D 建图与碰撞机制（直击 Bonus +10%）**：后端 `LingBot-Map` 持续对神经视频流做流式 3D 重建，前端右下角实时绘制 **3D 点云雷达小地图 + 探索覆盖率（Active Mapping 概念！）**。当重建点云检测到前方近距离障碍物时，触发**碰撞预警 Shader + 物理减速/护盾扣血**，并用客户端相机运动学做柔和碰撞回弹。
-  3. **混合 3D CG 前景 + 自定义 GLSL Shader（打满 CG 25%）**：
-     - 前景：60 FPS Three.js / ModernGL 渲染的 3D 扫描仪/机甲座舱边框 + 能量光束扫描特效（按 `Space`/`F` 发射主动雷达扫描波）。
-     - 延迟掩盖：鼠标转头瞬间，前端利用已知角速度 $\Delta\theta$ 构造单应矩阵 $H = K R(\Delta\theta) K^{-1}$ 对当前神经帧做即时 2D Homography Warping，消除 ~1s 块延迟带来的眩晕感。
-     - 后处理 Shader：低护盾色差/暗角（Chromatic Aberration + Vignette）、主动雷达脉冲边缘高亮、碰撞瞬间的故障扫描线（Glitch）。
-  4. **VLM/CLIP 自动裁判 + 动态 Prompt 导演（打满玩法 25%）**：
-     - 任务目标：在护盾耗尽或倒计时结束前，完成 **≥X% 空间探索覆盖率** 并扫描定位 **3 处异常能量核心/遗物**（由轻量 VLM/CLIP 裁判周期性检查当前帧是否出现目标特征，确认扫描成功加分）。
-     - 动态世界干预：每采集 1 处核心，Director 自动通过动态 Prompt 改变环境状态（如“黄昏尘暴降临”、“古代符文升空发光”），制造清晰的阶段推进感；支持胜/负结算画面与 `R` 键秒级重启关卡。
+### 参考方向示例：**第一人称机甲/座舱神经世界勘探（如《泰坦陨落》座舱思路）**
+- **核心思路**：
+  1. **相机空间前景规避世界系断裂**：玩家处于相对相机位置固定的第一人称载具座舱（或手持设备）内，前景 3D Mesh 永远在最前方，彻底避开神经背景缺 Z-buffer 与 `12.6% Action-Geometry Slip` 带来的穿帮问题；同时可利用每帧背景的全局白平衡/光色分析反哺前景光照，消除“贴纸感”。
+  2. **容错型 3D 点云雷达与软碰撞（直击 Bonus +10%）**：后端 `LingBot-Map 2.0` 输出的 `map_update` 作为全系统唯一显式 3D 世界系，在独立 3D 视口（如车载雷达屏）中渲染实时点云与探索率；碰撞风险经多帧平滑后驱动**软预警/护盾损耗**（不做容易因噪点误判而卡死玩家的硬墙锁死）。
+  3. **轻量化本地 60 Hz CG 增强（具体算法由线 B 自主选择）**：神经背景按原生 `16–20 FPS` 异步刷新（不做 4× RIFE/DLSS）；前端可按需选用 2D Homography 旋转延迟掩盖、轻量纯 GLSL 空间清晰化（如 AMD FidelityFX CAS）及自定义光照/状态着色器。
+  4. **闭环玩法与动态事件（具体规则由线 C 自主设计）**：可围绕探索率、异常扫描/VLM 判定、动态 Prompt 环境演变、胜负结算与 `R` 键 `< 1 s` 热重置构建完整可玩闭环。
 
 ---
 

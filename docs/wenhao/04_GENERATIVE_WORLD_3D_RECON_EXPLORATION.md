@@ -81,35 +81,48 @@ with model.create_stream() as stream:
 
 ---
 
-## 五、针对生成式世界的 `server/recon_3d.py` 工程设计蓝图
+## 五、当前已落地的 `server/recon_3d.py` 工程架构（2026-12-14）
 
 ```text
-WorldEngine._host_loop (16 FPS RGB uint8 on CPU)
+WorldEngine._host_loop (16-20 FPS RGB uint8 on CPU, 严格 16:9 / 832x464)
    │
-   ├──[Chunk 0 首秒加速初始化]：均匀抽取 8 帧 (idx = 0,2,4,6,8,10,12,14)
-   │     → 1 秒内立刻喂满 LingBot-Map 2.0 的 8-frame scale prefix，马上出第一张 3D 地图！
+   ├──[初始化阶段（前 8 帧前缀，解决开局静止/纯旋转零基线退化）]：
+   │     ① 开局 1.0 s 确定性纯平移校准微运镜（ΔX=+0.35, ΔY=0, ΔZ=+0.15，4 latents），
+   │        结束后丢弃期间累计鼠标增量零顿挫交还控制（--disable-intro-sweep 可关）；
+   │     ② 精确 rollout 索引采样 {0, 2, 4, 6, 8, 10, 12, 14} 喂入 8 帧前缀，并提供
+   │        --use-raw-first-frame A/B 开关对照“原始首帧 vs VAE 往返第 0 帧”；
+   │     ③ 缓冲前 8 帧真实 RGB，并用前缀 8 帧联合高置信度（depth_conf ≥ 1.5，兜底 top-20%）
+   │        标定 d_ref；开启 --enable-metric-depth-anchor 时用首帧真值深度算绝对米制尺度 s_metric。
    │
-   └──[Chunk >= 1 稳态旁路]：每个 chunk 抽 1~2 帧关键帧 → 丢旧队列 Queue(maxsize=1)
-         │
-         ▼ (独立线程 recon-3d-worker，绝不阻塞 GPU 生成主循环)
-   LingBot-Map 2.0 `stream.online(rgb_u8)` (独立 CUDA Stream / low-priority)
+   └──[稳态旁路 3 级 persistent 门控]：
+         ├─ Tier 1 (Δt ≥ 0.35 或 Δθ ≥ 12° 且 < max_persistent_keyframes):
+         │    persistent=True → 写入 KV-Cache 并积分体素（保护 64 帧滑窗与轨迹记忆）；
+         ├─ Tier 2 (Δt ≥ 0.05 或 Δθ ≥ 3°):
+         │    persistent=False → 仅 query_only/rollback 更新位姿与碰撞，不污染 KV 与体素票数；
+         └─ Tier 3 (静止): 跳过，0 GPU 开销。
+               │
+               ▼ (独立线程 recon-3d-worker，通过独立非抢占 map_q 推送，绝不阻塞主循环)
+   LingBot-Map 2.0 `stream.online(rgb_u8, persistent=...)`
          │  输出: poses_c2w, depth, intrinsics, depth_conf
          ▼
-   Filtering & Temporal Voxel Hash Grid (CPU NumPy, ~2-4 ms)
-         ├─ 1. 置信度过滤 (depth_conf > tau) + 深度截断 [0.25, 18.0]
+   Filtering & Temporal Voxel Hash Grid (CPU 向量化，~2-4 ms)
+         ├─ 1. 置信度过滤 (depth_conf ≥ 1.5) + 自适应深度范围截断（按 d_ref 缩放）
          ├─ 2. 反投影至地图世界系 P_w = T_map @ K^{-1} (u, v, d)
-         ├─ 3. 体素量化 (voxel_size = 0.12) + 命中计数投票 (hits >= 2) + 过期淘汰
-         ├─ 4. 前方安全锥碰撞查询 → nearest_obstacle_dist, collision_risk
-         └─ 5. 探索覆盖率统计 → explored_ratio, active_voxels
-         ▼
-   WebSocket `map_update`（每 0.5~1.0 s 推一次，下采样至 <= 3000 点，< 40 KB/s）
-         → 前端 Three.js 实时渲染 3D 雷达小地图 + 碰撞警报！
+         ├─ 3. 向量化单帧预聚合体素 (voxel_size = 0.015 * d_ref，np.unique+bincount 保证
+         │     同帧多像素至多计 +1 票 view_hits) + 跨帧投票 (view_hits ≥ 2) + 滑动时间窗淘汰
+         ├─ 4. 混合碰撞引擎 (世界系垂直躯干带 |Y_w - t_y| ≤ 0.18 * d_ref 排除地面，
+         │     融合活跃体素前向安全锥 + 360° 机身周向包络 + 2 帧防抖近距贴墙通道 + Attack-Release EMA)
+         └─ 5. 近景优先 + 全局均匀 snapshot() 下采样 (≤ 2000 点) + 探索率统计，
+               pose_map_c2w[:3, 3] 同步乘以 output_scale
+               ▼
+   WebSocket `map_update`（v0.2 契约：points_xyz, points_rgb, pose_map_c2w,
+         nearest_obstacle_dist, collision_risk, explored_ratio, d_ref 等）
+         → 前端独立 3D 雷达视口渲染 + 软碰撞预警（不做硬锁死卡墙）！
 ```
 
-### 与当前代码库的 0 侵入对接点
-我们刚才写 `server/world_engine.py` 时已经**提前埋好了完美接口**：
-- `WorldEngine.register_3d_callback(cb)` —— 每个 chunk 生成时自动回调 `(global_chunk_id, rgb_hwc_u8, pose_c2w)`；
-- 只需再补一个小回调（如首 chunk 传 8 帧初始化 + `on_reset` 回调），`server/recon_3d.py` 就能作为一个完全独立的旁路插件挂进 `server/ws_server.py`，把 `map_update` 消息直接按 `docs/protocol.md` 推给前端！
+### 已实现的 0 侵入对接链路
+- `WorldEngine.register_3d_callback` 与 `register_reset_callback` 已全面接通 `server/ws_server.py` 与 `StreamingRecon3D`；
+- 在 `ws_server.py` 中通过独立优先级队列 `map_q`（`maxsize=1`）推送 `map_update`，彻底与高帧率视频 `frame_q` 解耦隔离。
 
 ---
 
@@ -126,11 +139,11 @@ WorldEngine._host_loop (16 FPS RGB uint8 on CPU)
 
 ---
 
-## 七、推荐的下一步实操顺序（趁当前 G4 还在热着！）
+## 七、下一步实操：Colab G4 实机重测与参数调优（代码与 30 项单测已就绪）
 
-1. **Step 1（5 分钟探测）**：在当前在线的 `csc4140-g4` 上实测安装 `Robbyant/lingbot-map-v2`（或先在独立 venv / 同 venv 检查 `flashinfer` 依赖兼容性），并把 `robbyant/lingbot-map-v2-base-streaming` 权重缓存到 Google Drive `/content/drive/MyDrive/Colab/CSC4140/weights/`；
-2. **Step 2（离线真实帧试跑）**：直接从刚跑通的 `LingBot-World 2.0` 抓取一段 32 帧真实生成序列，丢进 `LingBot-Map 2.0` 实测单帧耗时（ms）、显存增量（GB）与导出 `.ply` 点云肉眼质检！
-3. **Step 3（实时耦合）**：编写 `server/recon_3d.py`（支持 `--recon-backend {lingbot_map2,dry}`），挂入 `server/ws_server.py` 发送真实 `map_update`，并同步更新 `tests/` 单元测试与 `benchmarks/` 实测记录。
+1. **Step 1（同步 G4 代码与启动双流服务）**：本地 `git push origin main` 后在在线的 `csc4140-g4` 拉取最新提交，运行 `scripts/colab/run_server.py` + `scripts/colab/start_tunnel.py`，用 `scripts/test_ws_client.py --frames 160 --test-reset --quality 88` 复测 `wss://colab.diokong.com/v1/realtime_video/generate`；
+2. **Step 2（`use_raw_first_frame` A/B 消融与点云导出质检）**：分别在默认（`False`）与 `--use-raw-first-frame` 下抓取开局 8 帧前缀与稳态轨迹，导出 `.ply` 点云对比初始 `d_ref` 稳定性、点云贴合度与颜色一致性；
+3. **Step 3（碰撞/体素阈值调优与落盘）**：基于 G4 真实游玩序列检视 `collision_risk` 时序曲线（验证低头看地不误报、贴墙触发与开阔天空恢复 `8.0`），按需微调 `ReconConfig` 默认阈值，并将最新实测曲线与消融表格写入 `benchmarks/`。
 
 ---
 

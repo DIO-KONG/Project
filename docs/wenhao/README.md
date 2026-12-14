@@ -19,5 +19,5 @@
 - `scripts/colab/verify_drive_weights.py` — 校验 Drive 权重与轮子完整性
 - `scripts/colab/bootstrap_g4.sh` — G4 开机环境初始化与 Drive → NVMe 权重/缓存同步（支持单文件 `inductor_cache_g4.tar` 秒级恢复）
 - `scripts/colab/run_server.py` — 通过 `colab exec` 在 G4 后台启动 `server/ws_server.py`（占 0 SSH 槽位）
-- `scripts/colab/start_tunnel.py` — 通过 `colab exec` 在 G4 启动 `cloudflared` 边缘隧道（输出高速 `wss://*.trycloudflare.com`）
+- `scripts/colab/start_tunnel.py` — 通过 `colab exec` 在 G4 启动 `cloudflared` 边缘隧道（支持 Named Tunnel `wss://colab.diokong.com/v1/realtime_video/generate` 与 Quick Tunnel 回退）
 - `scripts/tunnel_g4.sh` — 本地一键启动 Colab G4 SSH 端口转发隧道（仅限管理/调试，实时推流请用 `start_tunnel.py`）
