@@ -28,9 +28,9 @@
   - **NEVER invoke interactive Colab commands**: Do NOT run `colab drivemount`, `colab auth`, bare `colab ssh` (without `-- CMD`), or unpiped `colab repl` — ask Wenhao to run them in a local terminal. Pass secrets via `--env HF_TOKEN=...`, never Colab Web Secrets.
   - **Persistent Drive cache**: Weights, prebuilt `sm_120` wheels, and `.inductor_cache` live at `/content/drive/MyDrive/Colab/CSC4140/`; always `rsync` to `/content/` NVMe before running inference.
 
-### Team Member: Member B (TBD — replace with name)
+### Team Member: Member B (anran)
 - **Duties**: 60 FPS CG frontend (`client/`, **WebGL2 + Three.js + Vite + TypeScript**), async ring buffer/pacer, camera-space 3D foreground & custom GLSL shaders, optional latency masking/spatial upscaling/lighting coupling, 3D point-cloud viewport, live HUD. Concrete CG algorithm choices and visual designs are owned autonomously by Member B within `docs/protocol.md` (Agent must proactively align details with Member B).
-- **Local Env**: `TODO (OS, GPU, Node.js/npm path)` — detailed notes in `docs/member_b/`.
+- **Local Env**: NVIDIA GeForce RTX 5060 Laptop GPU  — detailed notes in `docs/anran/`.
 - **Offline Dev**: Use `./.venv/bin/python scripts/mock_server.py` (no Colab credentials needed).
 
 ### Team Member: Member C (TBD — replace with name)

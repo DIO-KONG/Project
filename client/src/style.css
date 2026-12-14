@@ -1,0 +1,13 @@
+body, html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: #222; /* 给个深色背景，方便看清绿色方块 */
+}
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}

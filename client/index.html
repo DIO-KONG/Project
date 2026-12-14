@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LingBot-World CG Frontend</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Three.js 3D 画布 -->
+      <canvas id="webgl-canvas"></canvas>
+
+      <!-- 右上角性能与输入 HUD -->
+      <div id="hud" style="
+        position: absolute;
+        top: 10px;
+        right: 10px;
+        background: rgba(0,0,0,0.72);
+        color: #00ff00;
+        padding: 10px 12px;
+        font-family: Consolas, Menlo, monospace;
+        font-size: 14px;
+        line-height: 1.45;
+        border: 1px solid rgba(0,255,0,0.25);
+        border-radius: 4px;
+        pointer-events: none;
+        z-index: 10;
+      ">
+        <div>Render FPS: <span id="hud-fps">0</span></div>
+        <div>Neural FPS: <span id="hud-neural-fps">0</span></div>
+        <div>Chunk Gen: <span id="hud-chunk-ms">0</span> ms</div>
+        <div>Buffer: <span id="hud-buffer">0 / 16</span></div>
+        <div>Input: <span id="hud-keys" style="color:#ffff00;">[ ]</span></div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
