@@ -70,7 +70,15 @@ def classify_assign_error(output: str) -> str:
     return "unknown"
 
 
-def validate_args(interval: float, jitter: float, max_attempts: int, min_cu: float) -> None:
+def validate_args(
+    interval: float,
+    jitter: float,
+    max_attempts: int,
+    min_cu: float,
+    backoff_factor: float = 1.0,
+    max_interval: float | None = None,
+    request_timeout: float = 90.0,
+) -> None:
     if interval < MIN_INTERVAL_S:
         raise ValueError(f"--interval must be >= {MIN_INTERVAL_S:.0f}s to stay polite/ToS-compliant (got {interval}s)")
     if jitter < 0.0:
@@ -79,6 +87,26 @@ def validate_args(interval: float, jitter: float, max_attempts: int, min_cu: flo
         raise ValueError(f"--max-attempts must be between 1 and {MAX_ALLOWED_ATTEMPTS} (got {max_attempts})")
     if min_cu < 0.0:
         raise ValueError(f"--min-cu must be >= 0 (got {min_cu})")
+    if backoff_factor < 1.0:
+        raise ValueError(f"--backoff-factor must be >= 1.0 (got {backoff_factor})")
+    if max_interval is not None and max_interval < interval:
+        raise ValueError(f"--max-interval ({max_interval}s) must be >= --interval ({interval}s)")
+    if request_timeout < 30.0:
+        raise ValueError(f"--request-timeout must be >= 30s (got {request_timeout}s)")
+
+
+def compute_sleep_seconds(
+    attempt: int,
+    interval: float,
+    jitter: float,
+    backoff_factor: float,
+    max_interval: float,
+    rng_val: float | None = None,
+) -> float:
+    """Compute bounded polite backoff sleep duration (>= MIN_INTERVAL_S)."""
+    base = min(max_interval, interval * (backoff_factor ** max(0, attempt - 1)))
+    extra = float(rng_val) if rng_val is not None else random.uniform(0.0, jitter)
+    return max(MIN_INTERVAL_S, base + max(0.0, extra))
 
 
 def notify_ready(session_name: str, gpu: str) -> None:
@@ -122,6 +150,9 @@ def main() -> int:
     p.add_argument("--gpu", default="G4", choices=["G4", "L4", "A100", "H100", "T4"])
     p.add_argument("--interval", type=float, default=120.0, help="Base wait seconds between retries (min 60s)")
     p.add_argument("--jitter", type=float, default=30.0, help="Extra random jitter seconds [0, jitter]")
+    p.add_argument("--backoff-factor", type=float, default=1.0, help="Gentle exponential multiplier per attempt (>= 1.0)")
+    p.add_argument("--max-interval", type=float, default=300.0, help="Max base wait seconds under backoff (>= interval)")
+    p.add_argument("--request-timeout", type=float, default=90.0, help="HTTP timeout for `colab new` (>= 30s)")
     p.add_argument("--max-attempts", type=int, default=20, help="Max attempts before giving up (max 60)")
     p.add_argument("--min-cu", type=float, default=50.0, help="Minimum CU balance required to allocate")
     p.add_argument("--colab-bin", default=default_colab, help="Path to colab CLI binary")
@@ -129,7 +160,15 @@ def main() -> int:
     args = p.parse_args()
 
     try:
-        validate_args(args.interval, args.jitter, args.max_attempts, args.min_cu)
+        validate_args(
+            args.interval,
+            args.jitter,
+            args.max_attempts,
+            args.min_cu,
+            backoff_factor=args.backoff_factor,
+            max_interval=args.max_interval,
+            request_timeout=args.request_timeout,
+        )
     except ValueError as exc:
         print(f"[acquire_g4] ERROR: {exc}", file=sys.stderr)
         return 2
@@ -169,7 +208,8 @@ def main() -> int:
     # 3. Polite, jittered retry loop (single assign POST per attempt — no hidden burst retries)
     print(
         f"[acquire_g4] Waiting for {args.gpu} session '{args.session}' "
-        f"(max {args.max_attempts} attempts, {args.interval:.0f}s + 0..{args.jitter:.0f}s jitter). Press Ctrl-C to stop."
+        f"(max {args.max_attempts} attempts, base {args.interval:.0f}s * {args.backoff_factor:.2f}^k <= {args.max_interval:.0f}s + 0..{args.jitter:.0f}s jitter, timeout={args.request_timeout:.0f}s). Press Ctrl-C to stop.",
+        flush=True,
     )
     for attempt in range(1, args.max_attempts + 1):
         ts = time.strftime("%H:%M:%S")
@@ -177,7 +217,10 @@ def main() -> int:
         res = run_colab(
             args.colab_bin,
             ["new", "-s", args.session, "--gpu", args.gpu],
-            env_extra={"COLAB_CLI_ASSIGN_RETRIES": "0"},
+            env_extra={
+                "COLAB_CLI_ASSIGN_RETRIES": "0",
+                "COLAB_CLI_REQUEST_TIMEOUT": str(args.request_timeout),
+            },
         )
         combined = (res.stdout or "") + "\n" + (res.stderr or "")
         if res.returncode == 0:
@@ -187,15 +230,34 @@ def main() -> int:
             print(f"\nNext step (run interactively):\n  {args.colab_bin} drivemount -s {args.session}")
             return 0
 
+        low = combined.lower()
+        if "timed out" in low or "readtimeout" in low:
+            sess_chk = run_colab(args.colab_bin, ["sessions"])
+            if sess_chk.returncode == 0 and is_session_active(sess_chk.stdout, args.session):
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] SUCCESS after client timeout reconciliation! "
+                    f"Session '{args.session}' is active."
+                )
+                print(sess_chk.stdout.strip())
+                notify_ready(args.session, args.gpu)
+                print(f"\nNext step (run interactively):\n  {args.colab_bin} drivemount -s {args.session}")
+                return 0
+
         kind = classify_assign_error(combined)
         first_err = next((ln.strip() for ln in combined.splitlines() if ln.strip()), "unknown error")
         if kind == "fatal":
             print(f"[{ts}] FATAL error (stopping immediately): {first_err}", file=sys.stderr)
             return 1
 
-        print(f"[{ts}] Unavailable ({kind}): {first_err}")
+        print(f"[{ts}] Unavailable ({kind}): {first_err}", flush=True)
         if attempt < args.max_attempts:
-            sleep_s = args.interval + random.uniform(0.0, args.jitter)
+            sleep_s = compute_sleep_seconds(
+                attempt,
+                args.interval,
+                args.jitter,
+                args.backoff_factor,
+                args.max_interval,
+            )
             print(f"[{ts}] Sleeping {sleep_s:.1f}s before next polite check...", flush=True)
             try:
                 time.sleep(sleep_s)
