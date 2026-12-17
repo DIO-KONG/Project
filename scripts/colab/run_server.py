@@ -90,6 +90,16 @@ def build_server_cmd(
     if metrics_out:
         cmd.extend(["--metrics-out", metrics_out])
 
+    for env_key, cli_flag in (
+        ("RECON_CONF_THRESHOLD", "--recon-conf-threshold"),
+        ("RECON_WINDOW_STEPS", "--recon-window-steps"),
+        ("RECON_MAX_RADIUS_DREF", "--recon-max-radius-dref"),
+        ("RECON_FOV_MARGIN_DEG", "--recon-fov-margin-deg"),
+    ):
+        val = env.get(env_key, "").strip()
+        if val:
+            cmd.extend([cli_flag, val])
+
     if _env_flag(env, "USE_RAW_FIRST_FRAME"):
         cmd.append("--use-raw-first-frame")
     if _env_flag(env, "DISABLE_INTRO_SWEEP"):

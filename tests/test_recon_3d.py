@@ -130,7 +130,7 @@ def test_process_map2_buffers_prefix_rgbs_and_clears_on_reset() -> None:
             if self.calls < 3:
                 return None
             poses = []
-            for offset_x in (0.0, 10.0, 20.0):
+            for offset_x in (0.0, 0.15, 0.30):
                 T = np.eye(4, dtype=np.float32)
                 T[0, 3] = offset_x
                 poses.append(T)
@@ -444,3 +444,210 @@ def test_snapshot_near_first_downsampling() -> None:
     far_in_out = [p for p in xyz if p[2] > 2.5]
     assert len(near_in_out) == 50
     assert len(far_in_out) == 50
+
+
+def test_ego_frustum_and_sliding_window_pruning() -> None:
+    H, W = 16, 16
+    K = np.array([[16.0, 0.0, W / 2.0], [0.0, 16.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rgb = np.full((H, W, 3), 150, dtype=np.uint8)
+    vmap = TemporalVoxelMap(
+        conf_threshold=1.15,
+        collision_conf_threshold=1.5,
+        min_hits=1,
+        pixel_stride=4,
+        sliding_window_steps=4,
+        frustum_half_hfov_deg=60.0,
+        frustum_half_vfov_deg=45.0,
+        frustum_max_dist_dref=4.0,
+        body_keep_radius_dref=0.60,
+        target_explored_cells=100,
+    )
+    vmap.calibrate_from_prefix([np.full((H, W), 1.0, dtype=np.float32)], [np.full((H, W), 2.5, dtype=np.float32)])
+
+    # Epoch 1: integrate front geometry at z=1.0 (> 0.60 body bubble) and close bubble point at z=0.40
+    T_fwd = np.eye(4, dtype=np.float32)
+    vmap.integrate(np.full((H, W), 1.0, dtype=np.float32), np.full((H, W), 2.5, dtype=np.float32), rgb, K, T_fwd)
+    vmap._voxels[(900, 0, 900)] = [2.0, 2.0, 0.0, 0.0, 0.40 * 2.0, 200.0, 200.0, 200.0, float(vmap._epoch), 2.0]
+    vmap._voxels[(901, 0, 901)] = [2.0, 2.0, 2.0 * 2.0, 0.0, 1.0 * 2.0, 200.0, 200.0, 200.0, float(vmap._epoch), 2.0]  # az=63.4deg > 60deg
+    vmap._voxels[(902, 0, 902)] = [2.0, 2.0, 0.0, 0.0, 5.0 * 2.0, 200.0, 200.0, 200.0, float(vmap._epoch), 2.0]  # dist=5.0 > 4.0
+    vmap._prune_ego_window(T_fwd)
+
+    # Lateral > 60deg and too-far > 4.0*d_ref are pruned immediately; z=0.4 and front z=1.0 survive
+    assert (901, 0, 901) not in vmap._voxels
+    assert (902, 0, 902) not in vmap._voxels
+    assert (900, 0, 900) in vmap._voxels
+    front_keys_before = [k for k in vmap._voxels if k != (900, 0, 900)]
+    assert len(front_keys_before) > 0
+    _, _, explored_before, _ = vmap.snapshot()
+    assert explored_before > 0.0
+
+    # Turn 180 deg (-Z): z=1.0 behind camera (> body_keep_radius=0.60) is pruned, while z=0.40 inside bubble survives
+    T_back = np.eye(4, dtype=np.float32)
+    T_back[:3, :3] = np.diag([-1.0, 1.0, -1.0])
+    vmap.query_only(np.full((H, W), 5.0, dtype=np.float32), np.full((H, W), 1.0, dtype=np.float32), K, T_back)
+    assert all(k not in vmap._voxels for k in front_keys_before)
+    assert (900, 0, 900) in vmap._voxels
+
+    # Advance 5 epochs (> sliding_window_steps=4): old bubble voxel expires too, while explored_ratio stays monotonic
+    for _ in range(5):
+        vmap.integrate(np.full((H, W), 1.5, dtype=np.float32), np.full((H, W), 2.5, dtype=np.float32), rgb, K, T_back)
+    assert (900, 0, 900) not in vmap._voxels
+    _, _, explored_after, _ = vmap.snapshot()
+    assert explored_after >= explored_before
+
+
+def test_immediate_current_fov_snapshot_and_dual_confidence_collision() -> None:
+    H, W = 24, 24
+    K = np.array([[24.0, 0.0, W / 2.0], [0.0, 24.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rgb = np.full((H, W, 3), 90, dtype=np.uint8)
+    rgb[..., 1] = 180
+    T = np.eye(4, dtype=np.float32)
+
+    vmap = TemporalVoxelMap(
+        conf_threshold=1.15,
+        collision_conf_threshold=1.5,
+        min_hits=2,
+        pixel_stride=2,
+        include_current_frame_in_snapshot=True,
+    )
+    vmap.calibrate_from_prefix([np.full((H, W), 1.0, dtype=np.float32)], [np.full((H, W), 2.5, dtype=np.float32)])
+
+    # Moderate-confidence foliage (conf=1.25 in [1.15, 1.5)) at close distance 0.20*d_ref:
+    # must appear IMMEDIATELY in snapshot() on frame 1, yet NEVER trigger collision risk!
+    foliage_d = np.full((H, W), 0.20, dtype=np.float32)
+    foliage_c = np.full((H, W), 1.25, dtype=np.float32)
+    for step in range(3):
+        _, risk = vmap.integrate(foliage_d, foliage_c, rgb, K, T)
+        assert risk == 0.0
+        if step == 0:
+            xyz1, _, _, cons1 = vmap.snapshot()
+            assert cons1 == 0
+            assert len(xyz1) > 0
+
+    # Solid obstacle (conf=2.5 >= 1.5) requires 2 hits before triggering collision
+    solid_c = np.full((H, W), 2.5, dtype=np.float32)
+    _, risk_s1 = vmap.integrate(foliage_d, solid_c, rgb, K, T)
+    assert risk_s1 == 0.0
+    near_s2, risk_s2 = vmap.integrate(foliage_d, solid_c, rgb, K, T)
+    assert near_s2 < 0.25
+    assert risk_s2 > 0.4
+
+
+def test_angular_stratified_snapshot_preserves_upper_and_far_regions() -> None:
+    vmap = TemporalVoxelMap(
+        min_hits=1,
+        max_stream_points=500,
+        near_stream_radius_dref=2.5,
+        near_stream_fraction=0.5,
+        snapshot_az_bins=16,
+        snapshot_el_bins=10,
+    )
+    vmap.d_ref = 1.0
+    vmap.output_scale = 1.0
+    vmap._last_pose_map = np.eye(4, dtype=np.float32)
+    vmap._epoch = 1
+
+    # 2500 dense close bottom/ground voxels (all within 2.5 * d_ref)
+    for i in range(2500):
+        x = -0.8 + (i % 50) * (1.6 / 49.0)
+        z = 0.5 + (i // 50) * (1.0 / 49.0)
+        vmap._voxels[(0, 1, i)] = [2.0, 2.0, x * 2.0, 0.4 * 2.0, z * 2.0, 180.0, 140.0, 100.0, 1.0, 2.0]
+
+    # 300 upper tree voxels (also within 2.5 * d_ref, farther than ground; old snapshot dropped 100% of these!)
+    for i in range(300):
+        x = -0.6 + (i % 30) * (1.2 / 29.0)
+        z = 1.9 + (i // 30) * (0.4 / 9.0)
+        vmap._voxels[(1, -1, 5000 + i)] = [2.0, 2.0, x * 2.0, -0.5 * 2.0, z * 2.0, 30.0, 180.0, 40.0, 1.0, 2.0]
+
+    xyz, _, _, consensus_n = vmap.snapshot()
+    assert consensus_n == 2800
+    assert len(xyz) == 500
+    upper_pts = [p for p in xyz if p[1] < 0.0]
+    # 300/2800 = 10.7% of input (and farther than ground); angular stratification preserves >=50 vs 0 previously
+    assert len(upper_pts) >= 50
+
+
+def test_steady_state_queue_drops_stale_frames_but_preserves_prefix() -> None:
+    recon = StreamingRecon3D(ReconConfig(backend="lingbot_map2"))
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    pose = np.eye(4, dtype=np.float32).tolist()
+
+    # During prefix acquisition, all 8 frames are preserved losslessly
+    for cid in range(8):
+        recon.on_keyframe(cid, 0, cid, rgb, pose)
+    assert recon._queue.qsize() == 8
+    while not recon._queue.empty():
+        recon._queue.get_nowait()
+
+    # In steady state, stale queued frames are dropped so only the newest frame remains
+    recon._prefix_complete = True
+    for cid in range(10, 15):
+        recon.on_keyframe(cid, cid - 7, 0, rgb, pose)
+    assert recon._queue.qsize() == 1
+    assert recon._queue.get_nowait()[0] == 14
+
+    # Hard world reset restores lossless prefix mode and empties queue
+    recon.on_keyframe(15, 8, 0, rgb, pose)
+    recon.on_world_reset(hard=True)
+    assert recon._prefix_complete is False
+    assert recon._queue.qsize() == 0
+
+
+def test_query_only_refreshes_current_fov_without_mutating_voxels() -> None:
+    H, W = 16, 16
+    K = np.array([[16.0, 0.0, W / 2.0], [0.0, 16.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+    class _QueryPreviewStream:
+        def __init__(self) -> None:
+            self.calls: list[bool] = []
+
+        def online(self, rgb_u8: np.ndarray, persistent: bool = True):
+            self.calls.append(persistent)
+            n = 2 if len(self.calls) == 2 else 1
+            if len(self.calls) < 2:
+                return None
+            T_yaw = np.eye(4, dtype=np.float32)
+            rad = math.radians(8.0)
+            T_yaw[:3, :3] = np.array(
+                [[math.cos(rad), 0.0, math.sin(rad)], [0.0, 1.0, 0.0], [-math.sin(rad), 0.0, math.cos(rad)]],
+                dtype=np.float32,
+            )
+            poses = [np.eye(4, dtype=np.float32), np.eye(4, dtype=np.float32)] if n == 2 else [T_yaw]
+            conf_val = 2.5 if persistent else 1.3
+            return {
+                "poses_c2w": poses,
+                "intrinsics": [K for _ in range(n)],
+                "depth": np.full((n, H, W, 1), 1.0, dtype=np.float32),
+                "depth_conf": np.full((n, H, W), conf_val, dtype=np.float32),
+            }
+
+        def close(self) -> None:
+            pass
+
+    recon = StreamingRecon3D(ReconConfig(backend="dry", emit_min_interval_s=0.0, pixel_stride=4))
+    stream = _QueryPreviewStream()
+    recon._model = SimpleNamespace(config=SimpleNamespace(scale_frames=2), create_stream=lambda: _QueryPreviewStream())
+    recon._stream = stream
+    captured: list[MapUpdatePacket] = []
+    recon.register_map_callback(captured.append)
+
+    green = np.broadcast_to(np.array([0, 200, 0], dtype=np.uint8), (H, W, 3)).copy()
+    red = np.broadcast_to(np.array([255, 0, 0], dtype=np.uint8), (H, W, 3)).copy()
+    pose0 = np.eye(4, dtype=np.float32)
+
+    recon._process_map2(0, green, pose_cmd=pose0)
+    recon._process_map2(0, green, pose_cmd=pose0)
+    vox_after_prefix = len(recon._vmap._voxels)
+    assert recon._persistent_in_rollout == 2
+
+    yaw8 = math.radians(8.0)
+    pose_yaw = np.eye(4, dtype=np.float32)
+    pose_yaw[:3, :3] = np.array(
+        [[math.cos(yaw8), 0.0, math.sin(yaw8)], [0.0, 1.0, 0.0], [-math.sin(yaw8), 0.0, math.cos(yaw8)]],
+        dtype=np.float32,
+    )
+    recon._process_map2(1, red, pose_cmd=pose_yaw)
+    assert recon.query_only_frames == 1
+    assert recon._persistent_in_rollout == 2
+    assert len(recon._vmap._voxels) == vox_after_prefix
+    assert any(tuple(c) == (255, 0, 0) for c in captured[-1].points_rgb)

@@ -459,6 +459,10 @@ def test_run_server_build_cmd_forwards_env_flags() -> None:
             "WS_FRAME_NUM": "1201",
             "WS_DEFAULT_IMAGE": "/tmp/a.png",
             "WS_METRICS_OUT": "/tmp/m.json",
+            "RECON_CONF_THRESHOLD": "1.2",
+            "RECON_WINDOW_STEPS": "3",
+            "RECON_MAX_RADIUS_DREF": "3.5",
+            "RECON_FOV_MARGIN_DEG": "10.0",
         },
         venv_python=Path("/tmp/venv/bin/python"),
         lingbot_repo=Path("/tmp/lingbot"),
@@ -477,6 +481,10 @@ def test_run_server_build_cmd_forwards_env_flags() -> None:
     assert cmd_custom[cmd_custom.index("--frame-num") + 1] == "1201"
     assert cmd_custom[cmd_custom.index("--default-image") + 1] == "/tmp/a.png"
     assert cmd_custom[cmd_custom.index("--metrics-out") + 1] == "/tmp/m.json"
+    assert cmd_custom[cmd_custom.index("--recon-conf-threshold") + 1] == "1.2"
+    assert cmd_custom[cmd_custom.index("--recon-window-steps") + 1] == "3"
+    assert cmd_custom[cmd_custom.index("--recon-max-radius-dref") + 1] == "3.5"
+    assert cmd_custom[cmd_custom.index("--recon-fov-margin-deg") + 1] == "10.0"
 
 
 def test_recon_warm_flag_and_idle_wake_resets_chunk_gen_ms() -> None:
