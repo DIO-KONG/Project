@@ -317,3 +317,110 @@ def test_mock_server_replay_mode_streams_loops_acks_and_resets(tmp_path: Path) -
                 assert rewound["image_bytes"] == b"WEBP-MARKER-0"
 
     asyncio.run(_run())
+
+
+def test_se3_pose_roundtrip_updates_rotation_and_translation() -> None:
+    ms = _load_mock_server()
+    expected = ms.MockWorldState(x=1.25, y=-0.35, z=2.75, yaw=0.55, pitch=-0.28)
+    pose = ms.build_pose_c2w(expected)
+
+    actual = ms.MockWorldState()
+    assert ms.apply_se3_pose(actual, pose) is True
+    assert actual.use_se3_control is True
+    assert np.isclose(actual.x, expected.x, atol=1e-5)
+    assert np.isclose(actual.y, expected.y, atol=1e-5)
+    assert np.isclose(actual.z, expected.z, atol=1e-5)
+    assert np.isclose(actual.yaw, expected.yaw, atol=1e-5)
+    assert np.isclose(actual.pitch, expected.pitch, atol=1e-5)
+
+    # Malformed / NaN inputs are ignored cleanly
+    assert ms.apply_se3_pose(actual, [[1, 0], [0, 1]]) is False
+    bad = np.eye(4)
+    bad[0, 3] = float("nan")
+    assert ms.apply_se3_pose(actual, bad) is False
+
+
+def test_mock_map_update_uses_stable_world_landmarks() -> None:
+    ms = _load_mock_server()
+    st = ms.MockWorldState(x=0.2, y=0.0, z=0.4, yaw=0.15, pitch=0.0)
+    m0 = ms.build_mock_map_update(st, chunk_id=0)
+    m1 = ms.build_mock_map_update(st, chunk_id=1)
+    m2 = ms.build_mock_map_update(st, chunk_id=2)
+    assert m0["points_xyz"] == m1["points_xyz"] == m2["points_xyz"]
+    assert m0["points_rgb"] == m1["points_rgb"] == m2["points_rgb"]
+
+
+def test_mock_collision_risk_increases_near_landmark() -> None:
+    ms = _load_mock_server()
+    open_state = ms.MockWorldState(x=0.0, y=0.0, z=0.0)
+    m_open = ms.build_mock_map_update(open_state, chunk_id=0)
+    assert m_open["collision_risk"] == 0.0
+    assert m_open["nearest_obstacle_dist"] > 1.0
+
+    # Place camera ~0.35 units from the ahead-right amber pillar at (1.6, 0.0, 3.0)
+    near_state = ms.MockWorldState(x=1.6, y=0.0, z=2.37)
+    m_near = ms.build_mock_map_update(near_state, chunk_id=1)
+    assert m_near["nearest_obstacle_dist"] < m_open["nearest_obstacle_dist"]
+    assert m_near["collision_risk"] > 0.5
+
+
+def test_mock_server_ws_se3_pose_and_intro_sweep() -> None:
+    ms = _load_mock_server()
+
+    async def _run() -> None:
+        async with websockets.serve(
+            lambda ws: ms.handle_client(ws, 160, enable_intro_sweep=True),
+            "127.0.0.1",
+            0,
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            async with websockets.connect(f"ws://127.0.0.1:{port}/v1/realtime_video/generate") as ws:
+                await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": "se3 + intro"}))
+                ready = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                assert ready["type"] == "ready"
+
+                # During the 16-frame intro sweep, player se3_pose is ignored and pose moves laterally (+X, +Z)
+                target_state = ms.MockWorldState(x=-2.0, y=0.0, z=-2.0, yaw=0.75, pitch=0.2)
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "event",
+                            "kind": "se3_pose",
+                            "event_id": 10,
+                            "payload": {"poses_c2w": [ms.build_pose_c2w(target_state)]},
+                        }
+                    )
+                )
+                intro_frames = []
+                while len(intro_frames) < 16:
+                    pkt = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    if pkt["type"] == "frame":
+                        intro_frames.append(pkt)
+                last_intro_pose = np.asarray(intro_frames[-1]["pose_c2w"], dtype=np.float64)
+                assert np.isclose(last_intro_pose[0, 3], 1.40, atol=1e-4)
+                assert np.isclose(last_intro_pose[2, 3], 0.60, atol=1e-4)
+
+                # After intro sweep finishes, explicit se3_pose drives both translation and rotation
+                post_target = ms.MockWorldState(x=1.5, y=-0.1, z=1.2, yaw=0.65, pitch=-0.22)
+                expected_pose = np.asarray(ms.build_pose_c2w(post_target), dtype=np.float64)
+                await ws.send(
+                    msgspec.msgpack.encode(
+                        {
+                            "type": "event",
+                            "kind": "se3_pose",
+                            "event_id": 11,
+                            "payload": {"poses_c2w": [expected_pose.tolist()]},
+                        }
+                    )
+                )
+                matched = False
+                for _ in range(20):
+                    pkt = msgspec.msgpack.decode(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    if pkt["type"] == "frame" and pkt.get("ack_event_id") == 11:
+                        got = np.asarray(pkt["pose_c2w"], dtype=np.float64)
+                        if np.allclose(got, expected_pose, atol=1e-5):
+                            matched = True
+                            break
+                assert matched
+
+    asyncio.run(_run())

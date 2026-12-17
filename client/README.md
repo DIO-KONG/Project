@@ -22,3 +22,23 @@
 - **同步与同尺度信号**：`frame.ack_event_id` 与逐 latent `pose_c2w` 已就绪，`map_update.pose_map_c2w[:3, 3]` 与 `points_xyz` 严格同尺度对齐，碰撞信号已含 360°+前向平滑（Three.js 前景相机 `vFOV` 可选参考对齐 `~58.7°` / `hFOV ≈ 90°`）。
 
 > 提醒：所有核心 CG 文件须包含清晰数学推导与坐标系约定注释，确保答辩可独立推导。
+
+## 快速运行与构建
+```bash
+# 1. 启动离线 Mock 推流端（支持真实 OpenCV SE(3) 与静态 3D 地标；可选加 --enable-intro-sweep 测试 1s 校准）
+./.venv/bin/python scripts/mock_server.py --fps 16
+
+# 2. 启动前端开发服务器（浏览器打开 http://localhost:5173，加 ?ws=wss://colab.diokong.com/v1/realtime_video/generate 可直连 G4）
+cd client && npm install && npm run dev
+
+# 3. 严格 TypeScript 校验与生产构建
+cd client && npm run build
+```
+
+## 模块结构与操作热键
+- [`src/core/camera_se3.ts`](src/core/camera_se3.ts)：OpenCV $SE(3)$ 相机运动学（$\le 45^\circ/\text{s}$ 限幅、4 潜帧外推、`event_id` 姿态历史与开局 1.0s 校准零顿挫同步）
+- [`src/core/ring_buffer.ts`](src/core/ring_buffer.ts)：有序异步 `ImageBitmap` 解码队列、自适应 16 Hz Pacer 与安全 GPU 纹理释放
+- [`src/render/background_pass.ts`](src/render/background_pass.ts)：逐像素 $H = K \Delta R K^{-1}$ 旋转时间扭曲与 5-tap AMD FidelityFX CAS 锐化
+- [`src/render/light_sampler.ts`](src/render/light_sampler.ts) + [`src/render/foreground_pass.ts`](src/render/foreground_pass.ts)：16×9 背景光色采样耦合 + 相机空间机甲座舱（Blinn-Phong + 半球光 + Schlick Fresnel）
+- [`src/render/radar_pass.ts`](src/render/radar_pass.ts)：OpenCV → Three.js ($B=\mathrm{diag}(1,-1,-1)$) 3D 点云雷达、动态 `d_ref` 比例环与轨迹视锥
+- **热键**：`WASD` 移动、`Q/E` 升降、`Shift` 冲刺、点击画布锁定鼠标转头、`M` 切换控制模式（`SE(3)` / `KEYS`）、`C` 开关 CAS 锐化、`F` 开关机甲座舱、`R` 热重置

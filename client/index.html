@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LingBot-World 2.0 — 60 FPS Hybrid CG Frontend</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="webgl-canvas"></canvas>
+
+      <!-- Subtle center reticle -->
+      <div id="reticle" aria-hidden="true"></div>
+
+      <!-- Calibration / Server error banner -->
+      <div id="hud-banner" class="banner" style="display: none;"></div>
+
+      <!-- Pointer lock guidance -->
+      <div id="hud-lock-hint">Click viewport to lock mouse look · WASD Move · Q/E Up/Down · Shift Sprint · R Reset</div>
+
+      <!-- Bottom-left 3D radar frame caption -->
+      <div id="radar-frame">
+        <div id="radar-label">3D RADAR · awaiting map_update</div>
+      </div>
+
+      <!-- Top-right live CG & protocol telemetry HUD -->
+      <aside id="hud">
+        <div class="hud-title">CSC4140 · LINGBOT-WORLD CG HUD</div>
+        <div class="hud-row"><span>Link</span><span id="hud-status">INIT</span></div>
+        <div class="hud-row"><span>Health</span><span id="hud-health">probing...</span></div>
+        <hr />
+        <div class="hud-row"><span>Render FPS</span><span id="hud-render-fps">0</span></div>
+        <div class="hud-row"><span>Neural FPS</span><span id="hud-neural-fps">0</span></div>
+        <div class="hud-row"><span>Chunk Gen</span><span id="hud-chunk-ms">0 ms</span></div>
+        <div class="hud-row"><span>Ring Buffer</span><span id="hud-buffer">0 / 6</span></div>
+        <div class="hud-row"><span>Ack / RTT</span><span id="hud-ack">#0 (0 ms)</span></div>
+        <div class="hud-row"><span>Input</span><span id="hud-keys" class="keys">[ IDLE ]</span></div>
+        <hr />
+        <div class="hud-row"><span>3D Points</span><span id="hud-recon-pts">0 pts</span></div>
+        <div class="hud-row"><span>Nearest Obs</span><span id="hud-recon-dist">--</span></div>
+        <div class="hud-row"><span>Explored</span><span id="hud-explored">0.0%</span></div>
+        <div class="hud-row">
+          <span>Collision</span>
+          <span class="risk-wrap">
+            <span class="risk-bar"><span id="hud-risk-fill"></span></span>
+            <span id="hud-risk-val">0.00</span>
+          </span>
+        </div>
+        <hr />
+        <div class="hud-controls">
+          <button id="btn-mode" type="button">Ctrl [M]: SE(3)</button>
+          <button id="btn-cas" type="button">CAS [C]: ON</button>
+          <button id="btn-cockpit" type="button">Cockpit [F]: ON</button>
+          <button id="btn-reset" type="button">Reset [R]</button>
+        </div>
+        <div class="hud-ws-bar">
+          <input id="ws-url-input" type="text" spellcheck="false" />
+          <button id="btn-connect" type="button">Connect</button>
+        </div>
+      </aside>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
