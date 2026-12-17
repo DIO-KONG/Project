@@ -42,3 +42,10 @@ cd client && npm run build
 - [`src/render/light_sampler.ts`](src/render/light_sampler.ts) + [`src/render/foreground_pass.ts`](src/render/foreground_pass.ts)：16×9 背景光色采样耦合 + 相机空间机甲座舱（Blinn-Phong + 半球光 + Schlick Fresnel）
 - [`src/render/radar_pass.ts`](src/render/radar_pass.ts)：OpenCV → Three.js ($B=\mathrm{diag}(1,-1,-1)$) 3D 点云雷达、动态 `d_ref` 比例环与轨迹视锥
 - **热键**：`WASD` 移动、`Q/E` 升降、`Shift` 冲刺、点击画布锁定鼠标转头、`M` 切换控制模式（`SE(3)` / `KEYS`）、`C` 开关 CAS 锐化、`F` 开关机甲座舱、`R` 热重置
+
+## 2026-12-18 真机试玩反馈与后续迭代建议（备忘，暂未实施）
+- **5-tap CAS 锐化已验证有效**：`832×464` 真机流下观感清晰度有明显提升，继续保留。
+- **体验级延迟缓解（操纵杆先动、画面后动）**：实测端到端延迟约 `1.0–1.5 s`（峰值 `~2000 ms`），后续可结合驾驶舱操纵杆/姿态仪即时联动动画吸收体感延迟，并优化鼠标限幅拖尾与 Ring Buffer 低水位。
+- **座舱 3D 资产升级**：当前 `foreground_pass.ts` 中的程序化几何仅作管线验证占位，待游戏设计侧（Member C）物色可用泰坦/机甲驾驶舱 `.glb` 模型后替换。
+- **雷达图形态升级**：因方案 A 点云聚焦当前 FOV，左下角独立方形小地图偏突兀，后续建议改为嵌入驾驶舱仪表台的**扇形/驾驶舱雷达图**。
+- **前景光照策略**：先沿用当前 `16×9` 背景光色耦合方案继续结合正式首帧验证效果；若表现不够理想，再回退/补充前端内置机甲座舱光源。

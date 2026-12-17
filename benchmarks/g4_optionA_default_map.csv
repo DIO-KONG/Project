@@ -1,0 +1,3 @@
+map_seq,rel_ts_s,phase,chunk_id,points_count,consensus_points,total_voxels,explored_ratio,nearest_obstacle_dist,collision_risk,d_ref,recon_ms,map_tx,map_ty,map_tz
+1,5.2928,walk_right,34,2000,3016,6208,1.0,1.101,0.0,0.2489,2684.41,0.067892,0.006786,0.035691
+2,6.6693,hot_reset,35,2000,3173,7509,1.0,0.997,0.0,0.2489,1396.77,0.058732,0.017136,0.123606
