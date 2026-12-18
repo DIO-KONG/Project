@@ -2,25 +2,22 @@ import * as THREE from 'three';
 import type { MapUpdateMsg } from '../protocol.ts';
 
 /**
- * Independent 3D Point-Cloud Radar & Visual Camera Frustum Viewport (`LingBot-Map 2.0`).
+ * Independent 3D Point-Cloud Radar rendered to an offscreen WebGLRenderTarget
+ * and consumed by the cockpit center-console circular radar screen.
  *
- * Coordinate Conversion & Mathematical Derivation:
- * - Backend `map_update` reports points & `pose_map_c2w` in OpenCV world coordinates:
- *     +X = right, +Y = down, +Z = forward (optical axis).
- * - Three.js uses right-handed OpenGL world coordinates:
- *     +X = right, +Y = up, -Z = forward.
- * - Basis-change similarity matrix B = diag(1, -1, -1, 1) (where det(B_3) = +1, B^{-1} = B):
- *     p_gl = B_3 * p_cv = (x, -y, -z)
- *     T_gl = B * T_cv * B^{-1}
- *   Preserves handedness and maps OpenCV forward (+Z) to Three.js forward (-Z) and OpenCV up (-Y) to Three.js up (+Y).
- * - Radar overhead camera looks straight down along -Y with explicit non-singular `up = (0, 0, -1)`
- *   so Three.js forward (-Z) always points UP on the radar mini-map and right (+X) points RIGHT.
- * - Scissor pass saves and restores the renderer's clear color and alpha so collision alerts never
- *   contaminate main background/foreground clearing.
+ * Important Three.js detail:
+ * - renderer has pixelRatio > 1 for the main canvas.
+ * - When rendering into a WebGLRenderTarget, do NOT call renderer.setViewport(0,0,rtSize,rtSize),
+ *   because WebGLRenderer multiplies viewport by pixelRatio, blowing past the RT's physical size.
+ * - Instead, rely on setRenderTarget(rt) which automatically binds the RT's own viewport in
+ *   physical pixels, then restore previous target & clear color afterwards.
  */
 export class RadarPass {
   public readonly scene = new THREE.Scene();
   public readonly camera = new THREE.PerspectiveCamera(50, 1, 0.1, 120);
+
+  private readonly rtSize = 256;
+  private readonly renderTarget: THREE.WebGLRenderTarget;
 
   private readonly maxPoints = 4096;
   private readonly pointGeometry = new THREE.BufferGeometry();
@@ -41,9 +38,15 @@ export class RadarPass {
   private currentDRef = 1.0;
   private currentCollisionRisk = 0.0;
 
-  private readonly savedClearColor = new THREE.Color();
-
   constructor() {
+    this.renderTarget = new THREE.WebGLRenderTarget(this.rtSize, this.rtSize, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+
     this.camera.up.set(0, 0, -1);
     this.camera.position.set(0, 6.0, 0);
     this.camera.lookAt(0, 0, 0);
@@ -59,7 +62,6 @@ export class RadarPass {
     points.frustumCulled = false;
     this.scene.add(points);
 
-    // Wireframe pyramid frustum pointing along Three.js -Z with apex at local origin (0, 0, 0)
     const apex = [0, 0, 0];
     const zFar = -0.75;
     const hw = 0.55;
@@ -81,7 +83,6 @@ export class RadarPass {
     this.frustumLines.matrixAutoUpdate = false;
     this.scene.add(this.frustumLines);
 
-    // Player-centered scaled reference rings (1*d_ref inner danger radius, 2.5*d_ref outer span)
     const makeRing = (radius: number, color: number, opacity: number) => {
       const m = new THREE.Mesh(
         new THREE.RingGeometry(radius - 0.02, radius + 0.02, 48),
@@ -94,7 +95,6 @@ export class RadarPass {
     this.ringGroup.add(makeRing(2.5, 0x22c55e, 0.28));
     this.scene.add(this.ringGroup);
 
-    // Player breadcrumb path in OpenGL space
     this.trailGeometry.setAttribute('position', new THREE.BufferAttribute(this.trailPositions, 3));
     this.trailGeometry.setDrawRange(0, 0);
     const trail = new THREE.Line(
@@ -105,6 +105,10 @@ export class RadarPass {
     this.scene.add(trail);
   }
 
+  public get texture(): THREE.Texture {
+    return this.renderTarget.texture;
+  }
+
   public clear(): void {
     this.pointGeometry.setDrawRange(0, 0);
     this.trailCount = 0;
@@ -113,6 +117,7 @@ export class RadarPass {
     this.currentDRef = 1.0;
     this.currentCollisionRisk = 0.0;
     this.frustumLines.matrix.identity();
+    this.frustumLines.matrixWorldNeedsUpdate = true;
     this.ringGroup.position.set(0, 0, 0);
     this.ringGroup.scale.setScalar(1.0);
     this.camera.position.set(0, 6.0, 0);
@@ -133,7 +138,6 @@ export class RadarPass {
       for (let i = 0; i < n; i++) {
         const p = pts[i];
         const c = rgb[i];
-        // Basis transform B = diag(1, -1, -1): OpenCV (x, y, z) -> Three.js (x, -y, -z)
         this.positions[i * 3] = p[0];
         this.positions[i * 3 + 1] = -p[1];
         this.positions[i * 3 + 2] = -p[2];
@@ -148,7 +152,6 @@ export class RadarPass {
 
     const pose = msg.pose_map_c2w;
     if (Array.isArray(pose) && pose.length >= 4) {
-      // Column-major arguments to Matrix4.set() are row-major; transform T_gl = B * T_cv * B^{-1}
       this.tmpMat4.set(
         pose[0][0], pose[0][1], pose[0][2], pose[0][3],
         pose[1][0], pose[1][1], pose[1][2], pose[1][3],
@@ -175,29 +178,27 @@ export class RadarPass {
     }
   }
 
-  public render(renderer: THREE.WebGLRenderer, viewWidth: number, viewHeight: number, dtSec: number): void {
+  public renderToTarget(renderer: THREE.WebGLRenderer, dtSec: number): void {
     const camHeight = Math.max(5.5, 6.4 * this.currentDRef);
     this.targetCamPos.set(this.playerPosGl.x, this.playerPosGl.y + camHeight, this.playerPosGl.z);
     const alpha = 1.0 - Math.exp(-8.0 * Math.min(Math.max(dtSec, 0), 0.1));
     this.camera.position.lerp(this.targetCamPos, alpha);
     this.camera.lookAt(this.playerPosGl);
 
-    const radarSize = Math.round(Math.min(220, Math.max(150, Math.min(viewWidth, viewHeight) * 0.28)));
-    const padX = 16;
-    const padY = 16;
+    const prevTarget = renderer.getRenderTarget();
+    const prevScissorTest = renderer.getScissorTest();
+    const prevClearColor = new THREE.Color();
+    renderer.getClearColor(prevClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
 
-    renderer.getClearColor(this.savedClearColor);
-    const savedAlpha = renderer.getClearAlpha();
-
-    renderer.setScissorTest(true);
-    renderer.setViewport(padX, padY, radarSize, radarSize);
-    renderer.setScissor(padX, padY, radarSize, radarSize);
-    renderer.setClearColor(this.currentCollisionRisk > 0.55 ? 0x3b0712 : 0x060b14, 0.92);
+    renderer.setRenderTarget(this.renderTarget);
+    renderer.setScissorTest(false);
+    renderer.setClearColor(this.currentCollisionRisk > 0.55 ? 0x3b0712 : 0x060b14, 1.0);
     renderer.clear();
     renderer.render(this.scene, this.camera);
 
-    renderer.setScissorTest(false);
-    renderer.setViewport(0, 0, viewWidth, viewHeight);
-    renderer.setClearColor(this.savedClearColor, savedAlpha);
+    renderer.setRenderTarget(prevTarget);
+    renderer.setScissorTest(prevScissorTest);
+    renderer.setClearColor(prevClearColor, prevClearAlpha);
   }
 }

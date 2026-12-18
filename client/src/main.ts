@@ -9,14 +9,6 @@ import { BackgroundLightSampler } from './render/light_sampler.ts';
 import { RadarPass } from './render/radar_pass.ts';
 import { HUDController } from './ui/hud.ts';
 
-/**
- * 4-Pass Hybrid 60 FPS CG Frontend Entrypoint (`client/src/main.ts`):
- *   Pass 1: Fullscreen neural video quad + fragment-shader Homography (H = K * DeltaR * K^-1) + 5-tap AMD CAS
- *   Pass 2: Camera-space 3D Titanfall-style mech cockpit (`clearDepth()`, Blinn-Phong + Hemisphere + Fresnel)
- *   Pass 3: Independent scissor 3D Point-Cloud Radar (`OpenCV -> Three.js` basis transform B = diag(1,-1,-1))
- *   Pass 4: Non-blocking DOM HUD telemetry & runtime controls
- */
-
 const queryWs = new URLSearchParams(window.location.search).get('ws');
 const envWs = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_WS_URL;
 const defaultWsUrl = queryWs || envWs || 'ws://127.0.0.1:30000/v1/realtime_video/generate';
@@ -32,8 +24,12 @@ const backgroundPass = new BackgroundPass(window.innerWidth, window.innerHeight)
 const foregroundPass = new CockpitForegroundPass(window.innerWidth, window.innerHeight);
 const radarPass = new RadarPass();
 const lightSampler = new BackgroundLightSampler();
-const framePacer = new AsyncFramePacer(16, 6);
+// 队列上限从 6 降到 4，减少最坏情况下的 pacing 延迟
+const framePacer = new AsyncFramePacer(16, 4);
 const cameraCtrl = new CameraSE3Controller();
+
+// 关键：把离屏雷达纹理绑定到驾驶舱中控圆屏 Shader
+foregroundPass.setRadarTexture(radarPass.texture);
 
 let latestCollisionRisk = 0.0;
 let renderFrameCount = 0;
@@ -106,7 +102,7 @@ const wsClient = new RealtimeWsClient(defaultWsUrl, {
     hud.updateMapTelemetry(msg);
   },
   onGameState: (_msg) => {
-    // Reserved for Member C closed-loop HUD fields (hp/score/artifacts)
+    // Reserved for Member C closed-loop HUD fields
   },
 });
 
@@ -119,7 +115,6 @@ function sendControlNow(nowMs: number): void {
   }
 }
 
-// Pointer lock & keyboard input wiring (strictly decoupled from network blocking)
 canvas.addEventListener('click', () => {
   if (document.pointerLockElement !== canvas) {
     canvas.requestPointerLock();
@@ -199,14 +194,12 @@ function animate(nowMs: number): void {
     renderFpsTimerMs = nowMs;
   }
 
-  // Step 1: Drain next paced 16 Hz neural frame without blocking 60 Hz render loop
   const paced = framePacer.step(nowMs, backgroundPass.texture);
   if (paced.swapped) {
     cameraCtrl.syncFromServerPoseIfNeeded(nowMs, paced.poseC2W);
     lightSampler.sampleIfDue(paced.bitmap, 4);
   }
 
-  // Step 2: Advance local SE(3) kinematics & emit periodic control events (10 Hz while moving/turning)
   cameraCtrl.step(dtSec, nowMs);
   const isMoving =
     cameraCtrl.activeKeys.size > 0 ||
@@ -216,7 +209,6 @@ function animate(nowMs: number): void {
     sendControlNow(nowMs);
   }
 
-  // Step 3: Compute rotational Homography residual DeltaR = R_ack^T * R_local & update passes
   const deltaR = cameraCtrl.computeResidualRotation(paced.ackEventId, paced.poseC2W, nowMs);
   backgroundPass.update({
     deltaR,
@@ -235,18 +227,18 @@ function animate(nowMs: number): void {
     });
   }
 
-  // Step 4: Render Pass 1 (BG) + Pass 2 (Depth-isolated FG Cockpit) + Pass 3 (3D Radar)
-  const viewW = window.innerWidth;
-  const viewH = window.innerHeight;
+  // 先把 3D 雷达渲染到离屏 RenderTarget，再画主场景，这样中控屏能采样到最新一帧
+  radarPass.renderToTarget(renderer, dtSec);
+
+  renderer.setRenderTarget(null);
+  renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
   renderer.clear();
   renderer.render(backgroundPass.scene, backgroundPass.camera);
   if (foregroundPass.visible) {
     renderer.clearDepth();
     renderer.render(foregroundPass.scene, foregroundPass.camera);
   }
-  radarPass.render(renderer, viewW, viewH, dtSec);
 
-  // Step 5: Update HUD
   hud.updateTick({
     nowMs,
     renderFps: measuredRenderFps,

@@ -29,6 +29,12 @@ import type { ControlMode } from '../protocol.ts';
  *    Given acknowledged frame pose R_ack and current player orientation R_local:
  *      DeltaR = R_ack^T * R_local
  *    transforms a local camera ray d_local into the acknowledged frame's camera ray d_ack.
+ *
+ * 5. Mouse Residual Backlog:
+ *    Raw mouse delta is converted to radians and queued, but the server enforces <= 45 deg/s.
+ *    To avoid "release drift" (pendingMouseYawRad continuing to turn the camera long after the
+ *    mouse stops), unconsumed backlog is capped and exponentially decayed each frame instead of
+ *    being linearly drained at 45 deg/s.
  */
 
 export const MAX_ROT_RAD_PER_S = Math.PI / 4; // 45 deg/s matching server/control.py
@@ -36,6 +42,10 @@ export const WALK_SPEED = 2.0; // 0.5 per 0.25s latent
 export const SPRINT_SPEED = 4.0; // 1.0 per 0.25s latent
 export const CALIBRATION_MS = 1000;
 export const MOUSE_SENS_RAD_PER_PX = 0.0018;
+
+// Residual mouse backlog cap (~12.6 deg) and decay time constant for post-release settling.
+export const MAX_PENDING_MOUSE_RAD = 0.22;
+const MOUSE_RESIDUAL_TAU_SEC = 0.055;
 
 export interface PoseRecord {
   eventId: number;
@@ -194,11 +204,25 @@ export class CameraSE3Controller {
   public accumulateMouse(movementX: number, movementY: number, nowMs: number): void {
     if (this.isCalibrating(nowMs)) return;
     if (movementX === 0 && movementY === 0) return;
+
     this.pendingMouseDx += movementX;
     this.pendingMouseDy += movementY;
-    this.pendingMouseYawRad += movementX * MOUSE_SENS_RAD_PER_PX;
+
+    const dyaw = movementX * MOUSE_SENS_RAD_PER_PX;
     // OpenCV pitch > 0 = up; mouse down (movementY > 0) decrements pitch (matches server/control.py)
-    this.pendingMousePitchRad -= movementY * MOUSE_SENS_RAD_PER_PX;
+    const dpitch = -movementY * MOUSE_SENS_RAD_PER_PX;
+
+    // Cap backlog so a single fast swipe cannot leave seconds of slow residual turning.
+    this.pendingMouseYawRad = THREE.MathUtils.clamp(
+      this.pendingMouseYawRad + dyaw,
+      -MAX_PENDING_MOUSE_RAD,
+      MAX_PENDING_MOUSE_RAD
+    );
+    this.pendingMousePitchRad = THREE.MathUtils.clamp(
+      this.pendingMousePitchRad + dpitch,
+      -MAX_PENDING_MOUSE_RAD,
+      MAX_PENDING_MOUSE_RAD
+    );
     this.dirty = true;
   }
 
@@ -237,6 +261,8 @@ export class CameraSE3Controller {
     }
 
     const maxRotStep = MAX_ROT_RAD_PER_S * dt;
+    const residualDecay = Math.exp(-dt / MOUSE_RESIDUAL_TAU_SEC);
+
     let keyYawAxis = 0;
     let keyPitchAxis = 0;
     if (this.activeKeys.has('J') || this.activeKeys.has('ARROWLEFT')) keyYawAxis -= 1;
@@ -244,13 +270,35 @@ export class CameraSE3Controller {
     if (this.activeKeys.has('I') || this.activeKeys.has('ARROWUP')) keyPitchAxis += 1;
     if (this.activeKeys.has('K') || this.activeKeys.has('ARROWDOWN')) keyPitchAxis -= 1;
 
-    const rawDyaw = keyYawAxis * maxRotStep + this.pendingMouseYawRad;
-    const rawDpitch = keyPitchAxis * maxRotStep + this.pendingMousePitchRad;
-    const dyaw = THREE.MathUtils.clamp(rawDyaw, -maxRotStep, maxRotStep);
-    const dpitch = THREE.MathUtils.clamp(rawDpitch, -maxRotStep, maxRotStep);
+    // Consume at most one server-allowed rotational step from mouse backlog.
+    const mouseStepYaw = THREE.MathUtils.clamp(
+      this.pendingMouseYawRad,
+      -maxRotStep,
+      maxRotStep
+    );
+    const mouseStepPitch = THREE.MathUtils.clamp(
+      this.pendingMousePitchRad,
+      -maxRotStep,
+      maxRotStep
+    );
 
-    this.pendingMouseYawRad = THREE.MathUtils.clamp(this.pendingMouseYawRad - dyaw, -0.35, 0.35);
-    this.pendingMousePitchRad = THREE.MathUtils.clamp(this.pendingMousePitchRad - dpitch, -0.35, 0.35);
+    // Rapidly decay unconsumed backlog instead of draining it slowly at 45 deg/s.
+    this.pendingMouseYawRad = THREE.MathUtils.clamp(
+      (this.pendingMouseYawRad - mouseStepYaw) * residualDecay,
+      -MAX_PENDING_MOUSE_RAD,
+      MAX_PENDING_MOUSE_RAD
+    );
+    this.pendingMousePitchRad = THREE.MathUtils.clamp(
+      (this.pendingMousePitchRad - mouseStepPitch) * residualDecay,
+      -MAX_PENDING_MOUSE_RAD,
+      MAX_PENDING_MOUSE_RAD
+    );
+
+    // Add keyboard rotation but keep total per-step rotation within the server limit.
+    const keyYawWanted = keyYawAxis * maxRotStep;
+    const keyPitchWanted = keyPitchAxis * maxRotStep;
+    const dyaw = THREE.MathUtils.clamp(mouseStepYaw + keyYawWanted, -maxRotStep, maxRotStep);
+    const dpitch = THREE.MathUtils.clamp(mouseStepPitch + keyPitchWanted, -maxRotStep, maxRotStep);
 
     this.yaw += dyaw;
     this.pitch = THREE.MathUtils.clamp(this.pitch + dpitch, -0.8, 0.8);
