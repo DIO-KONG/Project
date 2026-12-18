@@ -1,0 +1,40 @@
+{
+  "engine": "lingbot-world-v2-realtime",
+  "scenario": "full_suite",
+  "url": "wss://dishes-bulletin-therefore-host.trycloudflare.com/v1/realtime_video/generate",
+  "resolution": "832x464",
+  "frames_received": 192,
+  "ttff_ms": 2049.69,
+  "effective_fps": 9.54,
+  "frame_interval_p50_ms": 24.39,
+  "frame_interval_p95_ms": 187.94,
+  "chunk_gen_p50_ms": 832.33,
+  "encode_p50_ms": 9.36,
+  "frame_size_avg_kb": 82.06,
+  "bandwidth_mbps": 6.12,
+  "vram_max_gb": 21.16,
+  "ack_latency_p50_ms": 1428.21,
+  "reset_latency_ms": 10753.15,
+  "last_ack_event_id": 6,
+  "map_updates_received": 6,
+  "map_recon_p50_ms": 1126.47,
+  "last_map_summary": {
+    "chunk_id": 27,
+    "points_count": 2000,
+    "consensus_points": 3184,
+    "total_voxels": 6659,
+    "explored_ratio": 1.0,
+    "nearest_obstacle_dist": 0.426,
+    "collision_risk": 0.0,
+    "d_ref": 0.2215
+  },
+  "ply_points_written": 2000,
+  "exported_artifacts": {
+    "video": "recordings/2026-12-18/0230_optionA_full_suite/video.mp4",
+    "ply": "recordings/2026-12-18/0230_optionA_full_suite/pointcloud_final.ply",
+    "frames_csv": "benchmarks/g4_optionA_full_suite_frames.csv",
+    "map_csv": "benchmarks/g4_optionA_full_suite_map.csv",
+    "record_msgpack": "recordings/2026-12-18/0230_optionA_full_suite/recording.msgpack"
+  },
+  "timestamp_utc": "2026-12-17T18:30:34Z"
+}

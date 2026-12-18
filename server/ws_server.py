@@ -115,6 +115,15 @@ class RealtimeStreamingServer:
                     self.recon.cfg.enable_metric_depth_anchor if self.recon is not None else False
                 ),
                 "output_quality": self.engine.cfg.output_quality,
+                **(
+                    {
+                        "recon_conf_threshold": self.recon.cfg.conf_threshold,
+                        "recon_window_steps": self.recon.cfg.sliding_window_steps,
+                        "recon_max_radius_dref": self.recon.cfg.frustum_max_dist_dref,
+                    }
+                    if self.recon is not None and self.recon.cfg.backend != "none"
+                    else {}
+                ),
             },
             "server_ts_ms": int(time.time() * 1000),
         }
@@ -465,6 +474,10 @@ def main() -> None:
     parser.add_argument("--disable-intro-sweep", action="store_true")
     parser.add_argument("--use-raw-first-frame", action="store_true")
     parser.add_argument("--enable-metric-depth-anchor", action="store_true")
+    parser.add_argument("--recon-conf-threshold", type=float, default=1.15)
+    parser.add_argument("--recon-window-steps", type=int, default=4)
+    parser.add_argument("--recon-max-radius-dref", type=float, default=4.0)
+    parser.add_argument("--recon-fov-margin-deg", type=float, default=15.0)
     parser.add_argument("--no-pause-when-idle", action="store_true")
     parser.add_argument("--metrics-out", default=None)
     args = parser.parse_args()
@@ -485,11 +498,19 @@ def main() -> None:
         use_raw_first_frame=args.use_raw_first_frame,
         pause_when_idle=not args.no_pause_when_idle,
     )
+    fov_margin = max(0.0, float(args.recon_fov_margin_deg))
+    win_steps = max(0, int(args.recon_window_steps))
     recon_cfg = ReconConfig(
         backend=args.recon_backend,
         map2_repo=args.map2_repo,
         weights_dir=args.map2_weights,
         enable_metric_depth_anchor=args.enable_metric_depth_anchor,
+        conf_threshold=float(args.recon_conf_threshold),
+        sliding_window_steps=win_steps,
+        active_voxel_window_steps=win_steps,
+        frustum_max_dist_dref=float(args.recon_max_radius_dref),
+        frustum_half_hfov_deg=45.0 + fov_margin,
+        frustum_half_vfov_deg=30.0 + fov_margin,
     )
     try:
         asyncio.run(serve_forever(cfg, args.host, args.port, recon_cfg=recon_cfg, metrics_out=args.metrics_out))

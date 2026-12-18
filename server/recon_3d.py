@@ -1,4 +1,4 @@
-"""Real-time streaming 3D point-cloud reconstruction & collision sensing (`LingBot-Map 2.0`).
+"""Real-time ego-centric streaming 3D point-cloud & collision (`LingBot-Map 2.0`).
 
 Coordinate-Frame & Mathematical Derivations
 -------------------------------------------
@@ -9,34 +9,33 @@ Coordinate-Frame & Mathematical Derivations
          P_c = [ (u - c_x) * d / f_x,  (v - c_y) * d / f_y,  d ]^T
          P_w = R @ P_c + t.
 
-2. Why Visual Pose T_map Instead of Commanded Pose T_cmd?
-   - In generative world models, Plucker rays act as soft conditioning, producing measurable
-     Action-Geometry Slip (~12.6% Sim(3) ATE measured on Colab G4). Unprojecting depth using
-     T_cmd causes double-wall ghosting; `LingBot-Map 2.0` jointly estimates globally consistent
-     T_map and depth via causal Geometric Context Attention (GCA) + FlashInfer paged KV-cache.
+2. Why Ego-Centric FOV-Bounded Ultra-Short Sliding Window (Option A)?
+   - Generative world models (`LingBot-World 2.0`) lack persistent long-horizon 3D world
+     memory and exhibit ~12.6% Action-Geometry Slip; concurrently, `LingBot-Map 2.0` runs at
+     ~0.8-1.4 s/update on a shared G4 GPU. Global incremental mapping accumulates stale
+     ghost geometry and misses newly turned regions due to queue lag + `min_hits >= 2`.
+   - Steady-state `on_keyframe` therefore drops stale queued frames (`maxsize=1` effective),
+     while `TemporalVoxelMap` maintains a camera-centric sliding window of `sliding_window_steps`
+     epochs pruned to the current camera frustum `(±frustum_half_hfov_deg, ±frustum_half_vfov_deg,
+     dist <= frustum_max_dist_dref * d_ref)` union a 360-degree close safety bubble
+     `(dist <= body_keep_radius_dref * d_ref)`. Old or out-of-frustum voxels are shed immediately;
+     cumulative 2D explored cells remain tracked in `_visited_cells_2d` for monotonic `explored_ratio`.
 
-3. Auto-Scale Calibration & True Multi-View Voxel Consensus:
-   - `LingBot-Map 2.0` outputs arbitrary pseudo-metric scene scale. We auto-calibrate the
-     reference scene depth d_ref jointly over high-confidence prefix pixels (8-frame prefix)
-     and optionally anchor to true metric depth (`enable_metric_depth_anchor`):
-         voxel_size = max(0.005, voxel_size_ratio * d_ref)
-         d_min = 0.12 * d_ref,   d_max = 8.0 * d_ref
-   - Both emitted `points_xyz` and `pose_map_c2w[:3, 3]` are scaled identically via
-     `get_output_scale()` (`1 / d_ref` normalized or `s_metric`) so client radar pose
-     and consensus point cloud share the exact same coordinate frame.
-   - Each frame pre-aggregates points by voxel cell (`np.unique`) so `view_hits` increments
-     by at most `+1` per frame, preventing dense single-frame pixels from bypassing `min_hits >= 2`.
-   - Steady-state keyframes pass through a 3-tier `persistent` gate (persist / read-only query /
-     static skip) to preserve the 64-frame sliding window and 300-keyframe RoPE budget.
+3. Dual Confidence Gating & Auto-Scale Calibration:
+   - `d_ref` calibration, `solid_hits`, and collision sensing use the strict
+     `eff_col_conf = max(conf_threshold, collision_conf_threshold)` (default `1.5`), keeping
+     soft collision and near-clip detection immune to low-confidence foliage/sky noise.
+   - Visual point-cloud unprojection uses `conf_threshold` (default `1.15`) and immediately
+     surfaces latest-epoch FOV points in `snapshot()` (`include_current_frame_in_snapshot=True`),
+     preserving tree canopies and fast turns without false collision alarms.
 
-4. Hybrid Collision Sensing & Asymmetric Smoothing:
-   - Primary channel: active consensus voxels (`view_hits >= min_hits`, observed within
-     `active_voxel_window_steps`) filtered to the world-vertical torso band `|Y_w - t_y| <= 0.18 * d_ref`
-     (eliminating false floor alarms on downward camera pitch) and evaluated across both
-     the forward corridor and 360-degree body radius (catching strafe/reverse collisions).
-   - Secondary channel: single-frame near-clip wall detection (`conf >= 1.5` & `0 < d < d_min`,
-     disambiguating wall contact from open sky) + close corridor outpost with 2-frame
-     consecutive confirmation, fused through fast-attack / slow-release EMA smoothing.
+4. Angular-Stratified `snapshot()` Downsampling & Hybrid Collision:
+   - When candidates exceed `max_stream_points`, points are partitioned into near/far pools and
+     selected via `(az_bins x el_bins)` water-filling + per-bucket `linspace` depth stratification
+     so dense foreground ground cannot starve upper foliage or side ruins.
+   - Hybrid collision evaluates active `solid_hits >= min_hits` voxels in the world-vertical
+     torso band `|Y_w - t_y| <= 0.18 * d_ref` (forward corridor + 360-degree body envelope) fused
+     with 2-frame near-clip / close-corridor confirmation through fast-attack / slow-release EMA.
 """
 from __future__ import annotations
 
@@ -64,7 +63,8 @@ class ReconConfig:
     weights_dir: str = "/content/lingbot-map-v2-weights"
     device: str = "cuda:0"
     compile_model: bool = False  # Eager BF16 + FlashInfer already runs at ~97 ms/frame!
-    conf_threshold: float = 1.5
+    conf_threshold: float = 1.15
+    collision_conf_threshold: float = 1.5
     min_voxel_hits: int = 2
     pixel_stride: int = 4
     max_voxels: int = 40000
@@ -82,7 +82,16 @@ class ReconConfig:
     persist_min_rot_deg: float = 12.0
     query_min_trans: float = 0.05
     query_min_rot_deg: float = 3.0
-    active_voxel_window_steps: int = 32
+    sliding_window_steps: int = 4
+    active_voxel_window_steps: int = 4
+    enable_frustum_pruning: bool = True
+    frustum_half_hfov_deg: float = 60.0
+    frustum_half_vfov_deg: float = 45.0
+    frustum_max_dist_dref: float = 4.0
+    body_keep_radius_dref: float = 0.60
+    include_current_frame_in_snapshot: bool = True
+    snapshot_az_bins: int = 16
+    snapshot_el_bins: int = 10
     near_stream_radius_dref: float = 2.5
     near_stream_fraction: float = 0.5
     torso_height_half_dref: float = 0.18
@@ -141,12 +150,13 @@ class MapUpdatePacket:
 
 
 class TemporalVoxelMap:
-    """Scale-adaptive temporal voxel hash grid with true multi-frame voting & hybrid collision."""
+    """Ego-centric short-window voxel hash grid with dual-confidence & stratified export."""
 
     def __init__(
         self,
         *,
-        conf_threshold: float = 1.5,
+        conf_threshold: float = 1.15,
+        collision_conf_threshold: float = 1.5,
         min_hits: int = 2,
         pixel_stride: int = 4,
         max_voxels: int = 40000,
@@ -155,7 +165,16 @@ class TemporalVoxelMap:
         d_ref_min_valid_ratio: float = 0.01,
         d_ref_fallback_quantile: float = 0.80,
         voxel_size_ratio: float = 0.015,
-        active_voxel_window_steps: int = 32,
+        sliding_window_steps: int = 4,
+        active_voxel_window_steps: int = 4,
+        enable_frustum_pruning: bool = True,
+        frustum_half_hfov_deg: float = 60.0,
+        frustum_half_vfov_deg: float = 45.0,
+        frustum_max_dist_dref: float = 4.0,
+        body_keep_radius_dref: float = 0.60,
+        include_current_frame_in_snapshot: bool = True,
+        snapshot_az_bins: int = 16,
+        snapshot_el_bins: int = 10,
         near_stream_radius_dref: float = 2.5,
         near_stream_fraction: float = 0.5,
         torso_height_half_dref: float = 0.18,
@@ -170,6 +189,7 @@ class TemporalVoxelMap:
         risk_release_alpha: float = 0.30,
     ) -> None:
         self.conf_threshold = conf_threshold
+        self.collision_conf_threshold = collision_conf_threshold
         self.min_hits = min_hits
         self.pixel_stride = pixel_stride
         self.max_voxels = max_voxels
@@ -178,7 +198,16 @@ class TemporalVoxelMap:
         self.d_ref_min_valid_ratio = d_ref_min_valid_ratio
         self.d_ref_fallback_quantile = d_ref_fallback_quantile
         self.voxel_size_ratio = voxel_size_ratio
-        self.active_voxel_window_steps = active_voxel_window_steps
+        self.sliding_window_steps = max(0, int(sliding_window_steps))
+        self.active_voxel_window_steps = max(0, int(active_voxel_window_steps))
+        self.enable_frustum_pruning = bool(enable_frustum_pruning)
+        self.frustum_half_hfov_deg = float(frustum_half_hfov_deg)
+        self.frustum_half_vfov_deg = float(frustum_half_vfov_deg)
+        self.frustum_max_dist_dref = float(frustum_max_dist_dref)
+        self.body_keep_radius_dref = float(body_keep_radius_dref)
+        self.include_current_frame_in_snapshot = bool(include_current_frame_in_snapshot)
+        self.snapshot_az_bins = max(1, int(snapshot_az_bins))
+        self.snapshot_el_bins = max(1, int(snapshot_el_bins))
         self.near_stream_radius_dref = near_stream_radius_dref
         self.near_stream_fraction = near_stream_fraction
         self.torso_height_half_dref = torso_height_half_dref
@@ -196,20 +225,30 @@ class TemporalVoxelMap:
         self.output_scale: float | None = None
         self.metric_calibrated: bool = False
         self.voxel_size: float = 0.01
-        self._step = 0
-        # key=(vx, vy, vz) -> [view_hits, point_count, sx, sy, sz, sr, sg, sb, last_step]
+        self._epoch: int = 0
+        # key=(vx, vy, vz) -> [view_hits, point_count, sx, sy, sz, sr, sg, sb, last_epoch, solid_hits]
         self._voxels: dict[tuple[int, int, int], list[float]] = {}
+        self._visited_cells_2d: set[tuple[int, int]] = set()
+        self._latest_query_xyz: np.ndarray | None = None
+        self._latest_query_rgb: np.ndarray | None = None
         self._last_pose_map: np.ndarray = np.eye(4, dtype=np.float32)
         self._last_nearest_norm: float = 8.0
         self._smooth_risk: float = 0.0
         self._raw_near_streak: int = 0
 
+    @property
+    def _eff_collision_conf(self) -> float:
+        return max(self.conf_threshold, self.collision_conf_threshold)
+
     def clear(self) -> None:
         self._voxels.clear()
+        self._visited_cells_2d.clear()
+        self._latest_query_xyz = None
+        self._latest_query_rgb = None
         self.d_ref = None
         self.output_scale = None
         self.metric_calibrated = False
-        self._step = 0
+        self._epoch = 0
         self._last_pose_map = np.eye(4, dtype=np.float32)
         self._last_nearest_norm = 8.0
         self._smooth_risk = 0.0
@@ -234,7 +273,8 @@ class TemporalVoxelMap:
         d_all = np.concatenate([np.asarray(d, dtype=np.float32).ravel() for d in depths])
         c_all = np.concatenate([np.asarray(c, dtype=np.float32).ravel() for c in confs])
         valid = np.isfinite(d_all) & (d_all > 1e-4)
-        high_conf = valid & (c_all >= self.conf_threshold)
+        eff_col_conf = self._eff_collision_conf
+        high_conf = valid & (c_all >= eff_col_conf)
 
         if np.any(valid):
             min_hc = max(1, int(np.sum(valid) * self.d_ref_min_valid_ratio))
@@ -263,7 +303,7 @@ class TemporalVoxelMap:
                 & np.isfinite(d0)
                 & (d0 > 1e-4)
             )
-            gt_hc = gt_valid & (c0 >= self.conf_threshold)
+            gt_hc = gt_valid & (c0 >= eff_col_conf)
             mask = gt_hc if int(np.sum(gt_hc)) >= 16 else gt_valid
             if np.any(mask):
                 s_metric = float(np.median(gt0[mask] / d0[mask]))
@@ -273,24 +313,19 @@ class TemporalVoxelMap:
 
         return self.d_ref, self.output_scale
 
-    def integrate(
+    def _unproject_frame(
         self,
         depth: np.ndarray,
         conf: np.ndarray,
         rgb_u8: np.ndarray,
         K: np.ndarray,
         T_c2w: np.ndarray,
-    ) -> tuple[float, float]:
-        """Unproject one frame into the voxel grid and return `(nearest_dist_norm, collision_risk)`."""
-        self._step += 1
-        self._last_pose_map = np.asarray(T_c2w, dtype=np.float32)
-
-        if self.d_ref is None:
-            self.calibrate_from_prefix([depth], [conf])
-
-        d_ref = self.d_ref
-        d_min, d_max = 0.12 * d_ref, 8.0 * d_ref
-
+        *,
+        conf_min: float,
+        d_min: float,
+        d_max: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Unproject valid pixels from one RGB-D frame into world `(pts_w, cols_f64, conf_vals)`."""
         H, W = depth.shape
         ys = np.arange(0, H, self.pixel_stride)
         xs = np.arange(0, W, self.pixel_stride)
@@ -298,33 +333,114 @@ class TemporalVoxelMap:
         dv = depth[v, u]
         cv = conf[v, u]
 
-        mask = (cv >= self.conf_threshold) & (dv >= d_min) & (dv <= d_max) & np.isfinite(dv)
-        if np.any(mask):
-            um = u[mask].astype(np.float32)
-            vm = v[mask].astype(np.float32)
-            dm = dv[mask].astype(np.float32)
-            fx, fy = float(K[0, 0]), float(K[1, 1])
-            cx, cy = float(K[0, 2]), float(K[1, 2])
+        mask = (cv >= conf_min) & (dv >= d_min) & (dv <= d_max) & np.isfinite(dv)
+        if not np.any(mask):
+            return None
 
-            xc = (um - cx) * dm / max(1e-6, fx)
-            yc = (vm - cy) * dm / max(1e-6, fy)
-            zc = dm
+        um = u[mask].astype(np.float32)
+        vm = v[mask].astype(np.float32)
+        dm = dv[mask].astype(np.float32)
+        fx, fy = float(K[0, 0]), float(K[1, 1])
+        cx, cy = float(K[0, 2]), float(K[1, 2])
 
-            pts_cam = np.stack([xc, yc, zc], axis=-1)
-            R = self._last_pose_map[:3, :3]
-            t = self._last_pose_map[:3, 3]
-            pts_w = pts_cam @ R.T + t
+        xc = (um - cx) * dm / max(1e-6, fx)
+        yc = (vm - cy) * dm / max(1e-6, fy)
+        pts_cam = np.stack([xc, yc, dm], axis=-1)
+        R = T_c2w[:3, :3]
+        t = T_c2w[:3, 3]
+        pts_w = pts_cam @ R.T + t
 
-            if rgb_u8.shape[0] != H or rgb_u8.shape[1] != W:
-                rgb_rs = np.asarray(
-                    Image.fromarray(rgb_u8).resize((W, H), Image.Resampling.BILINEAR), dtype=np.uint8
-                )
-            else:
-                rgb_rs = rgb_u8
-            cols = rgb_rs[v[mask], u[mask]].astype(np.float64)
+        if rgb_u8.shape[0] != H or rgb_u8.shape[1] != W:
+            rgb_rs = np.asarray(
+                Image.fromarray(rgb_u8).resize((W, H), Image.Resampling.BILINEAR), dtype=np.uint8
+            )
+        else:
+            rgb_rs = rgb_u8
+        cols = rgb_rs[v[mask], u[mask]].astype(np.float64)
+        return pts_w, cols, cv[mask].astype(np.float32)
 
-            # Pre-aggregate points per voxel within this single frame so `view_hits`
-            # increments by at most +1 per frame (preventing same-frame multi-pixel bypass).
+    def _prune_ego_window(self, T_c2w: np.ndarray) -> int:
+        """Drop voxels outside the current camera frustum/safety bubble or past sliding TTL."""
+        if not self._voxels:
+            return 0
+        d_ref = self.d_ref or 1.0
+        T = np.asarray(T_c2w, dtype=np.float32)
+        R = T[:3, :3]
+        t = T[:3, 3]
+
+        keys = list(self._voxels.keys())
+        vals = list(self._voxels.values())
+        cnt = np.array([a[1] for a in vals], dtype=np.float32)
+        sums = np.array([[a[2], a[3], a[4]] for a in vals], dtype=np.float32)
+        P_w = sums / np.maximum(cnt[:, None], 1e-6)
+        epochs = np.array([a[8] for a in vals], dtype=np.float32)
+
+        fresh = (float(self._epoch) - epochs) <= float(self.sliding_window_steps)
+        P_c = (P_w - t) @ R
+        dist = np.linalg.norm(P_c, axis=1)
+        in_body_bubble = dist <= (self.body_keep_radius_dref * d_ref)
+
+        z_safe = np.maximum(P_c[:, 2], 1e-6)
+        az = np.abs(np.arctan2(P_c[:, 0], z_safe))
+        el = np.abs(np.arctan2(P_c[:, 1], np.hypot(P_c[:, 0], z_safe)))
+        in_frustum = (
+            (P_c[:, 2] > 0.0)
+            & (dist <= self.frustum_max_dist_dref * d_ref)
+            & (az <= math.radians(self.frustum_half_hfov_deg))
+            & (el <= math.radians(self.frustum_half_vfov_deg))
+        )
+        keep = fresh & (in_frustum | in_body_bubble)
+
+        dropped = 0
+        for idx, k in enumerate(keys):
+            if not keep[idx]:
+                self._voxels.pop(k, None)
+                dropped += 1
+        return dropped
+
+    def integrate(
+        self,
+        depth: np.ndarray,
+        conf: np.ndarray,
+        rgb_u8: np.ndarray,
+        K: np.ndarray,
+        T_c2w: np.ndarray,
+        *,
+        epoch: int | None = None,
+        prune: bool = True,
+    ) -> tuple[float, float]:
+        """Unproject one frame into the voxel grid and return `(nearest_dist_norm, collision_risk)`."""
+        if epoch is None:
+            self._epoch += 1
+        else:
+            self._epoch = max(self._epoch, int(epoch))
+        self._last_pose_map = np.asarray(T_c2w, dtype=np.float32)
+        self._latest_query_xyz = None
+        self._latest_query_rgb = None
+
+        if self.d_ref is None:
+            self.calibrate_from_prefix([depth], [conf])
+
+        d_ref = self.d_ref
+        d_min = 0.12 * d_ref
+        d_max_vis = (max(self.frustum_max_dist_dref, 1.0) if self.enable_frustum_pruning else 8.0) * d_ref
+        eff_col_conf = self._eff_collision_conf
+
+        unproj = self._unproject_frame(
+            depth,
+            conf,
+            rgb_u8,
+            K,
+            self._last_pose_map,
+            conf_min=self.conf_threshold,
+            d_min=d_min,
+            d_max=d_max_vis,
+        )
+        if unproj is not None:
+            pts_w, cols, cvals = unproj
+
+            # Pre-aggregate points per voxel within this single frame so `view_hits` and
+            # `solid_hits` increment by at most +1 per frame.
             keys = np.floor(pts_w / self.voxel_size).astype(np.int32)
             uniq_keys, inv, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
             n_u = len(uniq_keys)
@@ -334,17 +450,23 @@ class TemporalVoxelMap:
             sum_r = np.bincount(inv, weights=cols[:, 0], minlength=n_u)
             sum_g = np.bincount(inv, weights=cols[:, 1], minlength=n_u)
             sum_b = np.bincount(inv, weights=cols[:, 2], minlength=n_u)
+            has_solid = (
+                np.bincount(inv, weights=(cvals >= eff_col_conf).astype(np.float64), minlength=n_u) > 0
+            )
 
-            step_f = float(self._step)
+            epoch_f = float(self._epoch)
             voxels = self._voxels
+            min_h = float(self.min_hits)
             for idx_u, ka in enumerate(uniq_keys):
                 key = (int(ka[0]), int(ka[1]), int(ka[2]))
                 cnt = float(counts[idx_u])
                 sx, sy, sz = float(sum_x[idx_u]), float(sum_y[idx_u]), float(sum_z[idx_u])
                 sr, sg, sb = float(sum_r[idx_u]), float(sum_g[idx_u]), float(sum_b[idx_u])
+                solid_inc = 1.0 if has_solid[idx_u] else 0.0
                 acc = voxels.get(key)
                 if acc is None:
-                    voxels[key] = [1.0, cnt, sx, sy, sz, sr, sg, sb, step_f]
+                    acc = [1.0, cnt, sx, sy, sz, sr, sg, sb, epoch_f, solid_inc]
+                    voxels[key] = acc
                 else:
                     acc[0] += 1.0
                     acc[1] += cnt
@@ -354,10 +476,20 @@ class TemporalVoxelMap:
                     acc[5] += sr
                     acc[6] += sg
                     acc[7] += sb
-                    acc[8] = step_f
+                    acc[8] = epoch_f
+                    if len(acc) > 9:
+                        acc[9] += solid_inc
+                    else:
+                        acc.append(acc[0] - 1.0 + solid_inc)
+                if acc[0] >= min_h:
+                    self._visited_cells_2d.add((key[0], key[2]))
 
+            if prune and self.enable_frustum_pruning:
+                self._prune_ego_window(self._last_pose_map)
             if len(voxels) > self.max_voxels:
                 self._evict_stale()
+        elif prune and self.enable_frustum_pruning:
+            self._prune_ego_window(self._last_pose_map)
 
         return self.evaluate_collision(depth, conf, K, self._last_pose_map)
 
@@ -367,11 +499,39 @@ class TemporalVoxelMap:
         conf: np.ndarray,
         K: np.ndarray,
         T_c2w: np.ndarray,
+        rgb_u8: np.ndarray | None = None,
     ) -> tuple[float, float]:
-        """Evaluate pose + collision for Tier-2 read-only frames without mutating voxels."""
+        """Evaluate pose + collision for Tier-2 read-only frames & refresh current FOV preview."""
         self._last_pose_map = np.asarray(T_c2w, dtype=np.float32)
         if self.d_ref is None:
             self.calibrate_from_prefix([depth], [conf])
+        if self.enable_frustum_pruning:
+            self._prune_ego_window(self._last_pose_map)
+        if rgb_u8 is not None:
+            d_ref = self.d_ref or 1.0
+            d_min = 0.12 * d_ref
+            d_max_vis = (max(self.frustum_max_dist_dref, 1.0) if self.enable_frustum_pruning else 8.0) * d_ref
+            unproj = self._unproject_frame(
+                depth,
+                conf,
+                rgb_u8,
+                K,
+                self._last_pose_map,
+                conf_min=self.conf_threshold,
+                d_min=d_min,
+                d_max=d_max_vis,
+            )
+            if unproj is not None:
+                pts_w, cols, _ = unproj
+                if len(pts_w) > self.max_stream_points:
+                    pick = np.linspace(0, len(pts_w) - 1, self.max_stream_points, dtype=int)
+                    pts_w = pts_w[pick]
+                    cols = cols[pick]
+                self._latest_query_xyz = pts_w.astype(np.float32)
+                self._latest_query_rgb = cols.astype(np.float32)
+            else:
+                self._latest_query_xyz = None
+                self._latest_query_rgb = None
         return self.evaluate_collision(depth, conf, K, self._last_pose_map)
 
     def evaluate_collision(
@@ -381,21 +541,23 @@ class TemporalVoxelMap:
         K: np.ndarray,
         T_c2w: np.ndarray,
     ) -> tuple[float, float]:
-        """Hybrid collision sensing: active consensus voxels + 2-frame near-clip outpost + EMA."""
+        """Hybrid collision sensing: solid consensus voxels + 2-frame near-clip outpost + EMA."""
         d_ref = self.d_ref or 1.0
         d_min, d_max = 0.12 * d_ref, 8.0 * d_ref
+        eff_col_conf = self._eff_collision_conf
         T = np.asarray(T_c2w, dtype=np.float32)
         R = T[:3, :3]
         t = T[:3, 3]
 
-        # 1. Primary channel: active consensus voxels in world-vertical torso band
+        # 1. Primary channel: active solid consensus voxels in world-vertical torso band
         d_front_voxel = float("inf")
         d_body_voxel = float("inf")
         min_h = float(self.min_hits)
+        win_ttl = float(max(self.sliding_window_steps, self.active_voxel_window_steps))
         active = [
             acc
             for acc in self._voxels.values()
-            if acc[0] >= min_h and (self._step - acc[8]) <= self.active_voxel_window_steps
+            if (acc[9] if len(acc) > 9 else acc[0]) >= min_h and (self._epoch - acc[8]) <= win_ttl
         ]
         if active:
             P_w = np.array(
@@ -434,7 +596,7 @@ class TemporalVoxelMap:
         n_center = int(np.sum(center))
         near_clip = (
             center
-            & (cv >= self.conf_threshold)
+            & (cv >= eff_col_conf)
             & np.isfinite(dv)
             & (dv > 1e-4)
             & (dv < d_min)
@@ -444,7 +606,7 @@ class TemporalVoxelMap:
         else:
             d_raw = float("inf")
             valid_raw = (
-                (cv >= self.conf_threshold)
+                (cv >= eff_col_conf)
                 & np.isfinite(dv)
                 & (dv >= d_min)
                 & (dv <= d_max)
@@ -503,77 +665,154 @@ class TemporalVoxelMap:
         # 0.0 when obstacle >= 0.32 * d_ref; ramps smoothly to 1.0 at <= 0.14 * d_ref
         return TemporalVoxelMap._ramp_risk(nearest_dist_norm, 0.32, 0.14)
 
+    @staticmethod
+    def _stratified_select(
+        centroids: np.ndarray,
+        idxs: np.ndarray,
+        cap: int,
+        R: np.ndarray,
+        t: np.ndarray,
+        az_bins: int,
+        el_bins: int,
+    ) -> np.ndarray:
+        """Select up to `cap` indices via water-filling over (azimuth x elevation) bins + depth spread."""
+        if cap <= 0:
+            return np.empty(0, dtype=int)
+        if len(idxs) <= cap:
+            return idxs
+
+        P_c = (centroids[idxs] - t) @ R
+        dist = np.linalg.norm(P_c, axis=1)
+        az = np.arctan2(P_c[:, 0], P_c[:, 2])
+        el = np.arctan2(P_c[:, 1], np.hypot(P_c[:, 0], P_c[:, 2]))
+
+        az_b = np.clip(((az + math.pi) / (2.0 * math.pi) * az_bins).astype(int), 0, az_bins - 1)
+        el_b = np.clip(((el + math.pi / 2.0) / math.pi * el_bins).astype(int), 0, el_bins - 1)
+        bucket_ids = el_b * az_bins + az_b
+
+        buckets: dict[int, list[int]] = {}
+        for pos, b_id in enumerate(bucket_ids.tolist()):
+            buckets.setdefault(b_id, []).append(pos)
+
+        # Sort buckets by ascending size for exact O(B log B) water-filling allocation
+        ordered = sorted(buckets.items(), key=lambda kv: (len(kv[1]), kv[0]))
+        n_b = len(ordered)
+        remaining = cap
+        chosen_pos: list[np.ndarray] = []
+
+        for i, (_, members_list) in enumerate(ordered):
+            left = n_b - i
+            fair = remaining // left
+            rem_mod = remaining % left
+            m_len = len(members_list)
+            if m_len <= fair:
+                quota = m_len
+                remaining -= quota
+                sub_ordered = np.asarray(members_list, dtype=int)
+            else:
+                # All remaining buckets have m_len >= fair + 1; distribute fair / fair+1 across tail
+                for j in range(i, n_b):
+                    _, tail_list = ordered[j]
+                    q_j = fair + (1 if (j - i) < rem_mod else 0)
+                    arr = np.asarray(tail_list, dtype=int)
+                    arr = arr[np.argsort(dist[arr])]
+                    pick = np.linspace(0, len(arr) - 1, q_j, dtype=int)
+                    chosen_pos.append(arr[pick])
+                break
+            chosen_pos.append(sub_ordered)
+
+        if not chosen_pos:
+            return np.empty(0, dtype=int)
+        return idxs[np.concatenate(chosen_pos).astype(int)]
+
     def snapshot(self) -> tuple[list[list[float]], list[list[int]], float, int]:
-        """Return near-first + global downsampled `(points_xyz, points_rgb, explored_ratio, consensus_count)`."""
+        """Return angular-stratified local FOV `(points_xyz, points_rgb, explored_ratio, consensus_count)`."""
         min_h = float(self.min_hits)
-        consensus = [acc for acc in self._voxels.values() if acc[0] >= min_h]
-        # During very first frame before hits>=2 accumulates, fall back to hits>=1
-        if not consensus and self._voxels:
-            consensus = list(self._voxels.values())
+        consensus_keys = [k for k, acc in self._voxels.items() if acc[0] >= min_h]
+        for k in consensus_keys:
+            self._visited_cells_2d.add((k[0], k[2]))
+        consensus_count = len(consensus_keys)
+        explored_ratio = float(min(1.0, len(self._visited_cells_2d) / self.target_explored_cells))
 
-        consensus_count = len(consensus)
-        # 2D bird's-eye coverage on (vx, vz) plane
-        cells_2d = {(k[0], k[2]) for k, acc in self._voxels.items() if acc[0] >= min_h}
-        explored_ratio = float(min(1.0, len(cells_2d) / self.target_explored_cells))
+        epoch_f = float(self._epoch)
+        eligible = [
+            acc
+            for acc in self._voxels.values()
+            if acc[0] >= min_h
+            or (self.include_current_frame_in_snapshot and self._epoch > 0 and acc[8] == epoch_f)
+        ]
+        if not eligible and self._voxels:
+            eligible = list(self._voxels.values())
 
-        if consensus_count == 0:
-            return [], [], explored_ratio, 0
-
-        if consensus_count > self.max_stream_points:
-            d_ref = self.d_ref or 1.0
-            t_cur = self._last_pose_map[:3, 3]
-            centroids = np.array(
-                [[a[2] / a[1], a[3] / a[1], a[4] / a[1]] for a in consensus],
-                dtype=np.float32,
+        cand_xyz_parts: list[np.ndarray] = []
+        cand_rgb_parts: list[np.ndarray] = []
+        if eligible:
+            cand_xyz_parts.append(
+                np.array([[a[2] / a[1], a[3] / a[1], a[4] / a[1]] for a in eligible], dtype=np.float32)
             )
-            dist_sq = np.sum((centroids - t_cur) ** 2, axis=1)
+            cand_rgb_parts.append(
+                np.array([[a[5] / a[1], a[6] / a[1], a[7] / a[1]] for a in eligible], dtype=np.float32)
+            )
+        if self._latest_query_xyz is not None and len(self._latest_query_xyz) > 0:
+            cand_xyz_parts.append(self._latest_query_xyz)
+            cand_rgb_parts.append(self._latest_query_rgb)
+
+        if not cand_xyz_parts:
+            return [], [], round(explored_ratio, 4), consensus_count
+
+        cand_xyz = np.concatenate(cand_xyz_parts, axis=0)
+        cand_rgb = np.concatenate(cand_rgb_parts, axis=0)
+
+        if len(cand_xyz) > self.max_stream_points:
+            d_ref = self.d_ref or 1.0
+            R_cur = self._last_pose_map[:3, :3]
+            t_cur = self._last_pose_map[:3, 3]
+            dist_sq = np.sum((cand_xyz - t_cur) ** 2, axis=1)
             r_sq = (self.near_stream_radius_dref * d_ref) ** 2
             near_mask = dist_sq <= r_sq
             near_idxs = np.flatnonzero(near_mask)
             far_idxs = np.flatnonzero(~near_mask)
 
-            near_cap = min(len(near_idxs), max(0, int(self.max_stream_points * self.near_stream_fraction)))
-            if len(near_idxs) > 0 and near_cap > 0:
-                near_sorted = near_idxs[np.argsort(dist_sq[near_idxs])]
-                if len(near_sorted) > near_cap:
-                    pick_n = np.linspace(0, len(near_sorted) - 1, near_cap, dtype=int)
-                    chosen_near = near_sorted[pick_n]
-                    unused_near_mask = np.ones(len(near_sorted), dtype=bool)
-                    unused_near_mask[pick_n] = False
-                    rem_near = near_sorted[unused_near_mask]
-                else:
-                    chosen_near = near_sorted
-                    rem_near = np.empty(0, dtype=int)
+            if len(near_idxs) > 0 and len(far_idxs) > 0:
+                near_target = min(len(near_idxs), max(0, int(self.max_stream_points * self.near_stream_fraction)))
+                far_target = min(len(far_idxs), self.max_stream_points - near_target)
+                if near_target + far_target < self.max_stream_points:
+                    near_target = min(len(near_idxs), self.max_stream_points - far_target)
+            elif len(near_idxs) > 0:
+                near_target = min(len(near_idxs), self.max_stream_points)
+                far_target = 0
             else:
-                chosen_near = np.empty(0, dtype=int)
-                rem_near = near_idxs
+                near_target = 0
+                far_target = min(len(far_idxs), self.max_stream_points)
 
-            rem_budget = self.max_stream_points - len(chosen_near)
-            if len(far_idxs) > rem_budget and rem_budget > 0:
-                chosen_far = far_idxs[np.linspace(0, len(far_idxs) - 1, rem_budget, dtype=int)]
-            else:
-                chosen_far = far_idxs[:rem_budget] if rem_budget > 0 else np.empty(0, dtype=int)
-
-            still_needed = self.max_stream_points - len(chosen_near) - len(chosen_far)
-            chosen_extra = rem_near[:still_needed] if still_needed > 0 and len(rem_near) > 0 else np.empty(0, dtype=int)
-            final_idxs = np.concatenate([chosen_near, chosen_far, chosen_extra]).astype(int)
-            selected = [consensus[int(i)] for i in final_idxs]
+            chosen_near = self._stratified_select(
+                cand_xyz,
+                near_idxs,
+                near_target,
+                R_cur,
+                t_cur,
+                self.snapshot_az_bins,
+                self.snapshot_el_bins,
+            )
+            chosen_far = self._stratified_select(
+                cand_xyz,
+                far_idxs,
+                far_target,
+                R_cur,
+                t_cur,
+                self.snapshot_az_bins,
+                self.snapshot_el_bins,
+            )
+            final_idxs = np.concatenate([chosen_near, chosen_far]).astype(int)
+            sel_xyz = cand_xyz[final_idxs]
+            sel_rgb = cand_rgb[final_idxs]
         else:
-            selected = consensus
+            sel_xyz = cand_xyz
+            sel_rgb = cand_rgb
 
         d_scale = self.get_output_scale()
-        xyz = [
-            [
-                round((a[2] / a[1]) * d_scale, 3),
-                round((a[3] / a[1]) * d_scale, 3),
-                round((a[4] / a[1]) * d_scale, 3),
-            ]
-            for a in selected
-        ]
-        rgb = [
-            [int(a[5] / a[1]), int(a[6] / a[1]), int(a[7] / a[1])]
-            for a in selected
-        ]
+        xyz = np.round(sel_xyz * d_scale, 3).tolist()
+        rgb = np.clip(np.rint(sel_rgb), 0, 255).astype(int).tolist()
         return xyz, rgb, round(explored_ratio, 4), consensus_count
 
 
@@ -584,6 +823,7 @@ class StreamingRecon3D:
         self.cfg = config
         self._vmap = TemporalVoxelMap(
             conf_threshold=config.conf_threshold,
+            collision_conf_threshold=config.collision_conf_threshold,
             min_hits=config.min_voxel_hits,
             pixel_stride=config.pixel_stride,
             max_voxels=config.max_voxels,
@@ -592,7 +832,16 @@ class StreamingRecon3D:
             d_ref_min_valid_ratio=config.d_ref_min_valid_ratio,
             d_ref_fallback_quantile=config.d_ref_fallback_quantile,
             voxel_size_ratio=config.voxel_size_ratio,
+            sliding_window_steps=config.sliding_window_steps,
             active_voxel_window_steps=config.active_voxel_window_steps,
+            enable_frustum_pruning=config.enable_frustum_pruning,
+            frustum_half_hfov_deg=config.frustum_half_hfov_deg,
+            frustum_half_vfov_deg=config.frustum_half_vfov_deg,
+            frustum_max_dist_dref=config.frustum_max_dist_dref,
+            body_keep_radius_dref=config.body_keep_radius_dref,
+            include_current_frame_in_snapshot=config.include_current_frame_in_snapshot,
+            snapshot_az_bins=config.snapshot_az_bins,
+            snapshot_el_bins=config.snapshot_el_bins,
             near_stream_radius_dref=config.near_stream_radius_dref,
             near_stream_fraction=config.near_stream_fraction,
             torso_height_half_dref=config.torso_height_half_dref,
@@ -616,6 +865,7 @@ class StreamingRecon3D:
 
         self._frames_in_rollout = 0
         self._persistent_in_rollout = 0
+        self._prefix_complete = False
         self._pending_rgbs: list[np.ndarray] = []
         self._last_persist_cmd_pose: np.ndarray | None = None
         self._last_seen_cmd_pose: np.ndarray | None = None
@@ -686,6 +936,7 @@ class StreamingRecon3D:
         """Invoked by WorldEngine on `init` or `reset` to clear map and restart causal stream."""
         if not hard:
             return
+        self._prefix_complete = False
         self._reset_flag.set()
         # Drain stale queued frames from previous rollout
         while True:
@@ -706,7 +957,14 @@ class StreamingRecon3D:
         if self.cfg.backend == "none" or self._closed.is_set():
             return
         item = (global_chunk_id, rollout_chunk_id, frame_idx_in_chunk, rgb_hwc_u8, pose_c2w)
-        if self._queue.full():
+        if self._prefix_complete:
+            # Steady state: drop all stale queued frames so Map2 always reconstructs the latest view.
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+        elif self._queue.full():
             try:
                 self._queue.get_nowait()
             except queue.Empty:
@@ -720,6 +978,7 @@ class StreamingRecon3D:
         self._vmap.clear()
         self._frames_in_rollout = 0
         self._persistent_in_rollout = 0
+        self._prefix_complete = False
         self._pending_rgbs.clear()
         self._last_persist_cmd_pose = None
         self._last_seen_cmd_pose = None
@@ -793,6 +1052,8 @@ class StreamingRecon3D:
     def _process_dry(self, chunk_id: int, rgb_u8: np.ndarray, pose_cmd: list[list[float]]) -> None:
         t0 = time.perf_counter()
         self._frames_in_rollout += 1
+        if self._frames_in_rollout >= 2:
+            self._prefix_complete = True
         H, W = 64, 96
         K = np.array([[70.0, 0.0, W / 2.0], [0.0, 70.0, H / 2.0], [0.0, 0.0, 1.0]], dtype=np.float32)
         yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
@@ -897,16 +1158,26 @@ class StreamingRecon3D:
 
         nearest_norm, risk = 8.0, self._vmap._smooth_risk
         last_T = np.eye(4, dtype=np.float32)
+        shared_epoch = (self._vmap._epoch + 1) if n_out > 1 else None
         for j in range(n_out):
             last_T = pred["poses_c2w"][j]
             K = pred["intrinsics"][j]
             d = pred["depth"][j, :, :, 0]
             c = pred["depth_conf"][j]
             if is_persistent:
-                nearest_norm, risk = self._vmap.integrate(d, c, batch_rgbs[j], K, last_T)
+                nearest_norm, risk = self._vmap.integrate(
+                    d,
+                    c,
+                    batch_rgbs[j],
+                    K,
+                    last_T,
+                    epoch=shared_epoch,
+                    prune=(j == n_out - 1),
+                )
             else:
                 self.query_only_frames += 1
-                nearest_norm, risk = self._vmap.query_only(d, c, K, last_T)
+                nearest_norm, risk = self._vmap.query_only(d, c, K, last_T, rgb_u8=batch_rgbs[j])
+        self._prefix_complete = True
 
         self._maybe_emit(chunk_id, last_T, nearest_norm, risk, recon_ms, force=(n_out > 1))
 

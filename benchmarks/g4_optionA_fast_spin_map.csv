@@ -1,0 +1,4 @@
+map_seq,rel_ts_s,phase,chunk_id,points_count,consensus_points,total_voxels,explored_ratio,nearest_obstacle_dist,collision_risk,d_ref,recon_ms,map_tx,map_ty,map_tz
+1,8.5592,fast_spin,8,2000,2305,4234,1.0,1.214,0.0,0.1968,2472.82,0.051539,0.005047,0.022278
+2,10.2416,fast_spin,10,2000,2535,4413,1.0,1.217,0.0,0.1968,1673.38,0.044387,0.00448,0.018781
+3,11.2837,fast_spin,13,432,0,432,1.0,8.0,0.0,0.1968,1083.71,0.042197,-0.008473,0.04406
